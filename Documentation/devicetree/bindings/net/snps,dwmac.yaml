@@ -123,6 +123,8 @@ properties:
         - tesla,fsd-ethqos
         - thead,th1520-gmac
         - ultrarisc,dp1000-gmac
+        - toshiba,tc9564-xgmac
+        - toshiba,visconti-dwmac
 
   reg:
     minItems: 1
