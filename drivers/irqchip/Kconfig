@@ -855,6 +855,7 @@ config IRQCHIP_XILINX_SMMU_CSR
 config TC9564_MSIGEN
 	tristate "Toshiba TC9564 MSI distributor"
 	depends on TC9564_PCI
+	select GENERIC_IRQ_CHIP
 	default m
 	help
 	  This enables support for the "MSIGEN" MSI distributor embedded
