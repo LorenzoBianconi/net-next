@@ -1008,12 +1008,28 @@
 					 <0x2 0x0 0x0  0x83050000 0x0 0x4000  0x0 0x80000>,
 					 <0x4 0x0 0x0  0x83050000 0x0 0x84000  0x0 0x200000>;
 
+				pcie_s1b5d0f0_bar0_bus: pci-ep-bus@0 {
+					compatible = "simple-bus";
+					#address-cells = <1>;
+					#size-cells = <1>;
+					/* Map 0x0-0x7ffff to BAR 0 */
+					ranges = <0x0 0x0 0x0 0x0 0x4000>;
+				};
+
+				pcie_s1b5d0f0_bar2_bus: pci-ep-bus@2 {
+					compatible = "simple-bus";
+					#address-cells = <1>;
+					#size-cells = <1>;
+					/* Map 0x0-0x7ffff to BAR 2 */
+					ranges = <0x0 0x2 0x0 0x0  0x80000>;
+				};
+
 				pcie_s1b5d0f0_bar4_bus: pci-ep-bus@4 {
 					compatible = "simple-bus";
 					#address-cells = <1>;
 					#size-cells = <1>;
 					/* Map 0x0-0x1fffff to BAR 4 */
-					ranges = <0x0  0x4 0x0 0x0  0x200000>;
+					ranges = <0x0 0x4 0x0 0x0  0x200000>;
 				};
 			};
 
@@ -1027,15 +1043,38 @@
 					 <0x2 0x0 0x0  0x83050100 0x0 0x4000  0x0 0x80000>,
 					 <0x4 0x0 0x0  0x83050100 0x0 0x84000  0x0 0x200000>;
 
+				pcie_s1b5d0f1_bar0_bus: pci-ep-bus@0 {
+					compatible = "simple-bus";
+					#address-cells = <1>;
+					#size-cells = <1>;
+					/* Map 0x0-0x7ffff to BAR 0 */
+					ranges = <0x0 0x0 0x0 0x0 0x4000>;
+				};
+
 				pcie_s1b5d0f1_bar4_bus: pci-ep-bus@4 {
 					compatible = "simple-bus";
 					#address-cells = <1>;
 					#size-cells = <1>;
 					/* Map 0x0-0x1fffff to BAR 4 */
-					ranges = <0x0  0x4 0x0 0x0  0x200000>;
+					ranges = <0x0 0x4 0x0 0x0  0x200000>;
 				};
 			};
 		};
+	};
+};
+
+&pcie_s1b5d0f0_bar0_bus {
+	tc9564_br_susconf0: syscon@0 {
+		compatible = "toshiba,tc9564-config", "syscon";
+		reg = <0x0 0x4000>;
+	};
+};
+
+&pcie_s1b5d0f0_bar2_bus {
+	/* Cortex-M3 SRAM: 64 KiB IMEM at 0x0 and 64 KiB DMEM at 0x40000 */
+	tc9564_sram0: syscon@0 {
+		compatible = "toshiba,tc9564-sram", "syscon";
+		reg = <0x0 0x80000>;
 	};
 };
 
@@ -1072,18 +1111,23 @@
 		compatible = "toshiba,tc9564-xgmac";
 		reg = <0x40000 0x8000>;
 		status = "disabled";
+		toshiba,br-syscon = <&tc9564_br_susconf0>;
 		toshiba,config-syscon = <&tc9564_config_syscon0 0x1070>;
+		toshiba,sram-syscon = <&tc9564_sram0 0x47060>;
 
 		clocks = <&tc9564_ref_125mhz_clk>,
 			 <&tc9564_ref_250mhz_clk>,
 			 <&tc9564_clock0 CLOCK_MAC0_TX>,
 			 <&tc9564_clock0 CLOCK_MAC0_RX>,
-			 <&tc9564_clock0 CLOCK_MAC0_ALL>;
+			 <&tc9564_clock0 CLOCK_MAC0_ALL>,
+			 <&tc9564_clock0 CLOCK_MAC0_ALL>,
+			 <&tc9564_clock0 CLOCK_SRAM>;
 		clock-names = "stmmaceth",
 			      "ptp_ref",
 			      "mac-tx-clock",
 			      "mac-rx-clock",
-			      "mac-all-clock";
+			      "mac-all-clock",
+			      "sram-clock";
 
 		resets = <&tc9564_clock0 RESET_MAC0_MAC>,
 			 <&tc9564_clock0 RESET_MAC0_PMA>,
@@ -1108,7 +1152,8 @@
 				      <&tc9564_msigen0 15>,
 				      <&tc9564_msigen0 16>,
 				      <&tc9564_msigen0 17>,
-				      <&tc9564_msigen0 18>;
+				      <&tc9564_msigen0 18>,
+				      <&tc9564_msigen0 21>;
 		interrupt-names = "macirq",
 				  "tx-queue-0",
 				  "tx-queue-1",
@@ -1125,7 +1170,8 @@
 				  "rx-queue-4",
 				  "rx-queue-5",
 				  "rx-queue-6",
-				  "rx-queue-7";
+				  "rx-queue-7",
+				  "mbox";
 
 		snps,tso;
 		snps,pbl = <32>;
@@ -1190,6 +1236,13 @@
 	};
 };
 
+&pcie_s1b5d0f1_bar0_bus {
+	tc9564_br_susconf1: syscon@0 {
+		compatible = "toshiba,tc9564-config", "syscon";
+		reg = <0x0 0x4000>;
+	};
+};
+
 &pcie_s1b5d0f1_bar4_bus {
 	tc9564_msigen1: interrupt-controller@f100 {
 		compatible = "toshiba,tc9564-msigen";
@@ -1206,20 +1259,24 @@
 		compatible = "toshiba,tc9564-xgmac";
 		reg = <0x48000 0x8000>;
 		status = "disabled";
+		toshiba,br-syscon = <&tc9564_br_susconf1>;
 		toshiba,config-syscon = <&tc9564_config_syscon0 0x1074>;
+		toshiba,sram-syscon = <&tc9564_sram0 0x47060>;
 
 		clocks = <&tc9564_ref_125mhz_clk>,
 			 <&tc9564_ref_250mhz_clk>,
 			 <&tc9564_clock0 CLOCK_MAC1_TX>,
 			 <&tc9564_clock0 CLOCK_MAC1_RX>,
 			 <&tc9564_clock0 CLOCK_MAC1_ALL>,
-			 <&tc9564_clock0 CLOCK_MAC1_RMII>;
+			 <&tc9564_clock0 CLOCK_MAC1_RMII>,
+			 <&tc9564_clock0 CLOCK_SRAM>;
 		clock-names = "stmmaceth",
 			      "ptp_ref",
 			      "mac-tx-clock",
 			      "mac-rx-clock",
 			      "mac-all-clock",
-			      "mac-rmii-clock";
+			      "mac-rmii-clock",
+			      "sram-clock";
 
 		resets = <&tc9564_clock0 RESET_MAC1_MAC>,
 			 <&tc9564_clock0 RESET_MAC1_PMA>,
@@ -1244,7 +1301,8 @@
 				      <&tc9564_msigen1 15>,
 				      <&tc9564_msigen1 16>,
 				      <&tc9564_msigen1 17>,
-				      <&tc9564_msigen1 18>;
+				      <&tc9564_msigen1 18>,
+				      <&tc9564_msigen1 21>;
 		interrupt-names = "macirq",
 				  "tx-queue-0",
 				  "tx-queue-1",
@@ -1261,7 +1319,8 @@
 				  "rx-queue-4",
 				  "rx-queue-5",
 				  "rx-queue-6",
-				  "rx-queue-7";
+				  "rx-queue-7",
+				  "mbox";
 
 		snps,tso;
 		snps,pbl = <32>;
