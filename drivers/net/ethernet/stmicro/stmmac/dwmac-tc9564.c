@@ -9,6 +9,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/debugfs.h> /* REMOVE */
 #include <linux/iopoll.h>
 #include <linux/irqdomain.h>
 #include <linux/irqchip/chained_irq.h>
@@ -24,6 +25,7 @@
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "common.h"
+#include "dwmac-tc9564-mbox.h"
 #include "dwxgmac2.h"
 #include "stmmac.h"
 #include "stmmac_platform.h"
@@ -76,6 +78,13 @@
 #define COMM_CFG_WRITE_DATA_MASK		GENMASK(7, 0)
 #define WRITE_DATA_VALUE			0x04	/* Power-on value */
 
+#define REG_RSC_MNG_ID_ADDR			0x2000
+#define RSC_MNG_FN_TYPE_MASK			BIT(16)
+#define RSC_MNG_VF_FN_MASK			GENMASK(11, 8)
+#define RSC_MNG_PF_FN_MASK			GENMASK(3, 0)
+
+#define TC9564_PF_MAX_ID			1
+
 enum {
 	RESET_ID_MAC,
 	RESET_ID_XPCS,
@@ -110,6 +119,11 @@ struct tc9564_data {
 	struct clk_bulk_data *clocks;
 	u32 clock_count;
 
+	int id;
+
+	struct regmap *br_regmap;
+	struct regmap *sram_regmap;
+	u32 sram_offset;
 	struct regmap *config_regmap;
 	u32 emac_ctl_offset;
 
@@ -395,6 +409,221 @@ static int tc9564_dwmac_resume(struct device *dev, void *bsp_priv)
 	return 0;
 }
 
+static int tc9564_dwmac_mbox_get_index(struct tc9564_data *td,
+				       enum tc9564_mbox_msg_type src)
+{
+	static const int pf_vf_mbox_map[][3] = {
+		{  5,  7,  9 }, /* PF0 <-> VF0x */
+		{ 13, 15, 17 }, /* PF1 <-> VF1x */
+	};
+	int index = src - TC9564_MBOX_MSG_VF0;
+
+	if (index < 0)
+		return -EINVAL;
+
+	return pf_vf_mbox_map[td->id][src - TC9564_MBOX_MSG_VF0];
+}
+
+static int tc9564_dwmac_mbox_trigger_irq(struct tc9564_data *td,
+					 enum tc9564_mbox_msg_type src)
+{
+	u32 val;
+
+	regmap_read(td->br_regmap, REG_RSC_MNG_INT_CTRL_ADDR, &val);
+
+	switch (src) {
+	case TC9564_MBOX_MSG_MCU:
+		val |= RSC_MCU_IRQ_MASK;
+		break;
+	case TC9564_MBOX_MSG_VF2:
+		val |= RSC_VF2_IRQ_MASK;
+		break;
+	case TC9564_MBOX_MSG_VF1:
+		val |= RSC_VF1_IRQ_MASK;
+		break;
+	case TC9564_MBOX_MSG_VF0:
+		val |= RSC_VF0_IRQ_MASK;
+		break;
+	case TC9564_MBOX_MSG_PF0:
+	case TC9564_MBOX_MSG_PF1:
+		val |= RSC_PF_IRQ_MASK;
+		break;
+	default:
+		return -EINVAL;
+	}
+	regmap_write(td->br_regmap, REG_RSC_MNG_INT_CTRL_ADDR, val);
+
+	return 0;
+}
+
+#define TC9564_MBOX_MSG_LEN(_n)		((_n) / sizeof(u32))
+
+static int tc9564_dwmac_mbox_get_reply_status(struct tc9564_data *td,
+					      enum tc9564_mbox_msg_type src)
+{
+	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
+	u8 reply[TC9564_MBOX_ACK_SIZE] = {};
+	u32 offset = td->sram_offset;
+
+	offset += (index + TC9564_MBOX_PF_READ_ACK_MSG_OFF) *
+		  sizeof(struct tc9564_mbox_msg);
+	ret = regmap_bulk_read(td->sram_regmap, offset, (u32 *)reply,
+			       TC9564_MBOX_MSG_LEN(sizeof(reply)));
+	if (ret)
+		return ret;
+
+	return reply[0];
+}
+
+static int tc9564_dwmac_mbox_write(struct tc9564_data *td,
+				   struct tc9564_mbox_msg *msg,
+				   enum tc9564_mbox_msg_type src)
+{
+	int index = tc9564_dwmac_mbox_get_index(td, src);
+	u32 offset = td->sram_offset;
+
+	if (index < 0)
+		return index;
+
+	offset += index * sizeof(*msg);
+	return regmap_bulk_write(td->sram_regmap, offset, (u32 *)msg,
+				 TC9564_MBOX_MSG_LEN(sizeof(*msg)));
+}
+
+static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
+				  enum tc9564_mbox_msg_type src)
+{
+	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
+	struct tc9564_mbox_msg msg = {};
+	u32 offset = td->sram_offset;
+
+	if (index < 0)
+		return index;
+
+	offset += (index + TC9564_MBOX_PF_READ_RQ_MSG_OFF) * sizeof(msg);
+	ret = regmap_bulk_read(td->sram_regmap, offset, &msg,
+			       TC9564_MBOX_MSG_LEN(sizeof(msg)));
+	if (ret)
+		return ret;
+
+	switch (msg.data.tlv.type) {
+	case TC9564_MBOX_OP_VF_GET_LINK_STATUS:
+		msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
+		msg.data.tlv.type = TC9564_MBOX_OP_ACK_MSG;
+		msg.data.tlv.len = TC9564_MBOX_MSG_PHY_LINK_SIZE;
+		ret = tc9564_dwmac_mbox_write(td, &msg, src);
+		if (ret)
+			return ret;
+		break;
+	case TC9564_MBOX_OP_ACK_MSG:
+		dev_info(td->dev, "DONE\n");
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
+				      struct tc9564_mbox_msg *msg,
+				      enum tc9564_mbox_msg_type src)
+{
+	int ret = tc9564_dwmac_mbox_write(td, msg, src);
+	u32 val;
+
+	if (ret)
+		return ret;
+
+	ret = tc9564_dwmac_mbox_trigger_irq(td, src);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(tc9564_dwmac_mbox_get_reply_status,
+				val, val == TC9564_MBOX_REPLY_ACK,
+				USEC_PER_MSEC, 100 * USEC_PER_MSEC,
+				false, td, src);
+	if (ret)
+		return ret;
+
+	return tc9564_dwmac_mbox_read(td, src);
+}
+
+static int tc9564_dwmac_mbox_irq_hander(void *bsp_priv)
+{
+	struct tc9564_data *td = bsp_priv;
+	enum tc9564_mbox_msg_type src;
+	u32 val;
+
+	if (!td->sram_regmap)
+		return -EINVAL;
+
+	regmap_read(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR, &val);
+	regmap_write(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR,
+		     RSC_ST_IRQ_STATUS_MASK);
+
+	if ((val & RSC_ST_IRQ_MCU_MASK) == RSC_ST_IRQ_MCU_MASK) {
+		src = TC9564_MBOX_MSG_MCU;
+	} else if ((val & RSC_ST_IRQ_VF2_MASK) == RSC_ST_IRQ_VF2_MASK) {
+		src = TC9564_MBOX_MSG_VF2;
+	} else if ((val & RSC_ST_IRQ_VF1_MASK) == RSC_ST_IRQ_VF1_MASK) {
+		src = TC9564_MBOX_MSG_VF1;
+	} else if ((val & RSC_ST_IRQ_VF0_MASK) == RSC_ST_IRQ_VF0_MASK) {
+		src = TC9564_MBOX_MSG_VF0;
+	} else if ((val & RSC_ST_IRQ_PF_MASK) == RSC_ST_IRQ_PF_MASK) {
+		if (td->id)
+			src = TC9564_MBOX_MSG_PF1;
+		else
+			src = TC9564_MBOX_MSG_PF0;
+	} else {
+		return -EINVAL;
+	}
+
+	return tc9564_dwmac_mbox_read(td, src);
+}
+
+static int tc9564_dwmac_vf_phy_link(struct tc9564_data *td,
+				    enum tc9564_mbox_msg_type src)
+{
+	struct tc9564_mbox_msg msg = {
+		.data = {
+			.tlv = {
+				.type = TC9564_MBOX_OP_PHY_LINK,
+				.len = TC9564_MBOX_MSG_PHY_LINK_SIZE,
+			},
+		},
+	};
+
+	return tc9564_dwmac_mbox_send_msg(td, &msg, src);
+}
+
+/* HACK - REMOVE */
+static int tc9564_dwmac_vf_link_set(void *data, u64 val)
+{
+	struct tc9564_data *td = data;
+
+	tc9564_dwmac_vf_phy_link(td, TC9564_MBOX_MSG_VF0);
+	tc9564_dwmac_vf_phy_link(td, TC9564_MBOX_MSG_VF1);
+	tc9564_dwmac_vf_phy_link(td, TC9564_MBOX_MSG_VF2);
+
+	return 0;
+}
+
+static int tc9564_dwmac_vf_link_get(void *data, u64 *val)
+{
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_vf_link, tc9564_dwmac_vf_link_get,
+			 tc9564_dwmac_vf_link_set, "%llu\n");
+
+static void tc9564_dwmac_alloc_debugfs(struct tc9564_data *td)
+{
+	struct dentry *dir = debugfs_create_dir("stmmaceth-vf", NULL);
+
+	debugfs_create_file_unsafe("link", 0600, dir, td, &fops_vf_link);
+}
+
 static int tc9564_probe_config_dt(struct tc9564_data *td)
 {
 	struct platform_device *pdev = to_platform_device(td->dev);
@@ -462,6 +691,7 @@ static int tc9564_probe_config_dt(struct tc9564_data *td)
 	plat->mac_setup = tc9564_mac_setup;
 	plat->pcs_init = tc9564_pcs_init;
 	plat->select_pcs = tc9564_select_pcs;
+	plat->mbox_irq_handler = tc9564_dwmac_mbox_irq_hander;
 
 	plat->bsp_priv = td;
 
@@ -507,6 +737,7 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 	struct tc9564_data *td;
 	struct device_node *np;
 	struct regmap *regmap;
+	u32 val;
 	int ret;
 
 	td = devm_kzalloc(dev, sizeof(*td), GFP_KERNEL);
@@ -514,8 +745,26 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	td->dev = dev;
-
 	np = dev_of_node(dev);
+
+	regmap = syscon_regmap_lookup_by_phandle(np, "toshiba,br-syscon");
+	if (IS_ERR(regmap))
+		return dev_err_probe(dev, PTR_ERR(regmap),
+				     "failed to get br regmap\n");
+	td->br_regmap = regmap;
+
+	ret = regmap_read(td->br_regmap, REG_RSC_MNG_ID_ADDR, &val);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read RSC_ID reg\n");
+
+	if (FIELD_GET(RSC_MNG_VF_FN_MASK, val) ||
+	    FIELD_GET(RSC_MNG_FN_TYPE_MASK, val))
+		return -EINVAL;
+
+	td->id = FIELD_GET(RSC_MNG_PF_FN_MASK, val);
+	if (td->id > TC9564_PF_MAX_ID)
+		return -EINVAL;
+
 	regmap = syscon_regmap_lookup_by_phandle_args(np,
 						      "toshiba,config-syscon",
 						      1, &td->emac_ctl_offset);
@@ -523,6 +772,16 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(regmap),
 				     "failed to get config regmap\n");
 	td->config_regmap = regmap;
+
+	regmap = syscon_regmap_lookup_by_phandle_args(np,
+						      "toshiba,sram-syscon",
+						      1, &td->sram_offset);
+	if (IS_ERR(regmap))
+		return dev_err_probe(dev, PTR_ERR(regmap),
+				     "failed to get sram regmap\n");
+	td->sram_regmap = regmap;
+	BUILD_BUG_ON(TC9564_MBOX_ACK_SIZE % sizeof(u32));
+	BUILD_BUG_ON(TC9564_MBOX_DATA_SIZE % sizeof(u32));
 
 	ret = tc9564_reset_init(td);
 	if (ret)
@@ -548,6 +807,9 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, ret, "failed stmmac probe\n");
 		goto err_disable_mac;
 	}
+
+	/* HACK - REMOVE */
+	tc9564_dwmac_alloc_debugfs(td);
 
 	return 0;
 

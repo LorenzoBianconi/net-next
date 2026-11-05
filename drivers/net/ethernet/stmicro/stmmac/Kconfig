@@ -375,6 +375,14 @@ config DWMAC_TC9564
 	  This provides support for the ethernet controllers found on these
 	  devices.
 
+config DWMAC_TC9564_VF
+	tristate "Toshiba TC9564 DWMAC VF support"
+	depends on DWMAC_TC9564
+	depends on PCI
+	help
+	  This driver supports Toshiba TC9564 (and Qualcomm QPS615) virtual
+	  functions.
+
 config DWMAC_TEGRA
 	tristate "NVIDIA Tegra MGBE support"
 	depends on ARCH_TEGRA || COMPILE_TEST

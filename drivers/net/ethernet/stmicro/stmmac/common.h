@@ -394,6 +394,7 @@ enum request_irq_err {
 	REQ_IRQ_ERR_SFTY_CE,
 	REQ_IRQ_ERR_WOL,
 	REQ_IRQ_ERR_MAC,
+	REQ_IRQ_ERR_MBOX,
 	REQ_IRQ_ERR_NO,
 };
 

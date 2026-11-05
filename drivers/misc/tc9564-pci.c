@@ -73,10 +73,11 @@ static const struct pci_device_id tc9564_function_id_table[] = {
 MODULE_DEVICE_TABLE(pci, tc9564_function_id_table);
 
 static struct pci_driver tc9564_function_driver = {
-	.name		= KBUILD_MODNAME,
-	.id_table	= tc9564_function_id_table,
-	.probe		= tc9564_function_probe,
-	.remove		= tc9564_function_remove,
+	.name			= KBUILD_MODNAME,
+	.id_table		= tc9564_function_id_table,
+	.probe			= tc9564_function_probe,
+	.remove			= tc9564_function_remove,
+	.sriov_configure	= pci_sriov_configure_simple,
 };
 module_pci_driver(tc9564_function_driver);
 

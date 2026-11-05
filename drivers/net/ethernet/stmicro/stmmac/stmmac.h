@@ -38,6 +38,7 @@ struct stmmac_resources {
 	int sfty_ue_irq;
 	int rx_irq[MTL_MAX_RX_QUEUES];
 	int tx_irq[MTL_MAX_TX_QUEUES];
+	int mbox_irq;
 };
 
 enum stmmac_txbuf_type {
@@ -254,6 +255,7 @@ struct stmmac_msi {
 	/*irq name */
 	char int_name_mac[IFNAMSIZ + 9];
 	char int_name_wol[IFNAMSIZ + 9];
+	char int_name_mbox[IFNAMSIZ + 9];
 	char int_name_lpi[IFNAMSIZ + 9];
 	char int_name_sfty[IFNAMSIZ + 10];
 	char int_name_sfty_ce[IFNAMSIZ + 10];
@@ -362,6 +364,7 @@ struct stmmac_priv {
 	unsigned long active_vlans[BITS_TO_LONGS(VLAN_N_VID)];
 	unsigned int num_svlans;
 	int sfty_irq;
+	int mbox_irq;
 	struct stmmac_msi *msi;
 
 #ifdef CONFIG_DEBUG_FS

@@ -789,6 +789,15 @@ int stmmac_get_platform_resources(struct platform_device *pdev,
 	if (ret)
 		return ret;
 
+	/* Mailbox irq */
+	stmmac_res->mbox_irq = platform_get_irq_byname_optional(pdev, "mbox");
+	if (stmmac_res->mbox_irq < 0) {
+		if (stmmac_res->mbox_irq == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+
+		dev_info(&pdev->dev, "IRQ mailbox not found\n");
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(stmmac_get_platform_resources);
