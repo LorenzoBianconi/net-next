@@ -2,7 +2,10 @@
 //Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
 #include <linux/pci.h>
+#include <soc/toshiba/tc9564-dwmac.h>
+
 #include "dwmac-tc9564-mbox.h"
+#include "dwxgmac2.h"
 #include "stmmac.h"
 
 /* MSIGEN Registers */
@@ -12,7 +15,11 @@
 	(TC9564_MSI_BASE +				\
 	 TC9564_MSI_PF1_OFFSET + ((_v) * 0x0100) +	\
 	 ((_p) * 0x300))
+#define TC9564_MSI_INT_TX(_n)				BIT(3 + (_n))
+#define TC9564_MSI_INT_RX(_n)				BIT(11 + (_n))
 #define TC9564_MSI_INT_MBOX_MASK			BIT(21)
+#define TC9564_MAC_BASE(_n)				\
+	((_n) ? 0x48000 : 0x40000)
 
 struct tc9564_vf {
 	struct device *dev;
@@ -23,6 +30,9 @@ struct tc9564_vf {
 
 	int id;
 	int pf_id;
+
+	struct stmmac_desc_ops desc;
+	struct stmmac_dma_ops dma;
 };
 
 static int tc9564_dwmac_vf_mbox_get_index(struct tc9564_vf *hw,
@@ -141,9 +151,9 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 	return tc9564_dwmac_vf_mbox_read(hw, src);
 }
 
-
-static int tc9564_dwmac_vf_mbox_irq_hander(struct tc9564_vf *hw)
+static int tc9564_dwmac_vf_mbox_irq_hander(void *bsp_priv)
 {
+	struct tc9564_vf *hw = bsp_priv;
 	enum tc9564_mbox_msg_type src;
 	u32 val;
 
@@ -164,23 +174,6 @@ static int tc9564_dwmac_vf_mbox_irq_hander(struct tc9564_vf *hw)
 	return tc9564_dwmac_vf_mbox_read(hw, src);
 }
 
-static irqreturn_t tc9564_dwmac_vf_irq_handler(int irq, void *priv)
-{
-	struct tc9564_vf *hw = priv;
-
-	tc9564_dwmac_vf_mbox_irq_hander(hw);
-
-	return IRQ_HANDLED;
-}
-
-static int tc9564_dwmac_vf_msi_init(struct tc9564_vf *hw)
-{
-	writel(TC9564_MSI_INT_MBOX_MASK,
-	       hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
-
-	return 0;
-}
-
 static int tc9564_dwmac_vf_get_link_status(struct tc9564_vf *hw)
 {
 	struct tc9564_mbox_msg msg = {
@@ -194,6 +187,158 @@ static int tc9564_dwmac_vf_get_link_status(struct tc9564_vf *hw)
 	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
 }
 
+static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
+				    struct plat_stmmacenet_data *plat,
+				    struct stmmac_resources *res)
+{
+	int ret;
+
+	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
+	if (ret < 0)
+		return ret;
+
+	plat->mbox_irq_handler = tc9564_dwmac_vf_mbox_irq_hander;
+	res->irq = pci_irq_vector(pdev, 0);
+
+	return 0;
+}
+
+static bool tc9564_dwmac_vf_chan_enabled(struct tc9564_vf *hw, u32 chan)
+{
+	return chan == hw->id - 1;
+}
+
+static void tc9564_dwmac_vf_init_rx_chan(struct stmmac_priv *priv,
+					 void __iomem *ioaddr,
+					 struct stmmac_dma_cfg *dma_cfg,
+					 dma_addr_t phy, u32 chan)
+{
+	u64 translated = phy + TC9564_SLV00_SRC_ADDR;
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	if (!tc9564_dwmac_vf_chan_enabled(hw, chan))
+		return;
+
+	dwxgmac2_dma_init_rx_chan(priv, ioaddr, dma_cfg, phy, chan);
+
+	writel(upper_32_bits(translated),
+	       ioaddr + XGMAC_DMA_CH_RxDESC_HADDR(chan));
+	writel(lower_32_bits(translated),
+	       ioaddr + XGMAC_DMA_CH_RxDESC_LADDR(chan));
+}
+
+static void tc9564_dwmac_vf_init_tx_chan(struct stmmac_priv *priv,
+					 void __iomem *ioaddr,
+					 struct stmmac_dma_cfg *dma_cfg,
+					 dma_addr_t phy, u32 chan)
+{
+	u64 translated = phy + TC9564_SLV00_SRC_ADDR;
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	if (!tc9564_dwmac_vf_chan_enabled(hw, chan))
+		return;
+
+	dwxgmac2_dma_init_tx_chan(priv, ioaddr, dma_cfg, phy, chan);
+
+	writel(upper_32_bits(translated),
+	       ioaddr + XGMAC_DMA_CH_TxDESC_HADDR(chan));
+	writel(lower_32_bits(translated),
+	       ioaddr + XGMAC_DMA_CH_TxDESC_LADDR(chan));
+}
+
+static void tc9564_dwmac_vf_enable_dma_irq(struct stmmac_priv *priv,
+					   void __iomem *ioaddr,
+					   u32 chan, bool rx, bool tx)
+{
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u32 val;
+
+	if (!tc9564_dwmac_vf_chan_enabled(hw, chan))
+		return;
+
+	val = readl(hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id)) |
+	      TC9564_MSI_INT_MBOX_MASK;
+	if (tx)
+		val |= TC9564_MSI_INT_TX(chan);
+	if (rx)
+		val |= TC9564_MSI_INT_RX(chan);
+	writel(val, hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
+}
+
+static void tc9564_dwmac_vf_desc_set_addr(struct dma_desc *p, dma_addr_t addr)
+{
+	u64 translated = addr + TC9564_SLV00_SRC_ADDR;
+
+	p->des0 = cpu_to_le32(lower_32_bits(translated));
+	p->des1 = cpu_to_le32(upper_32_bits(translated));
+}
+
+static void tc9564_dwmac_vf_desc_set_sec_addr(struct dma_desc *p,
+					      dma_addr_t addr,
+					      bool is_valid)
+{
+	u64 translated = addr + TC9564_SLV00_SRC_ADDR;
+
+	p->des2 = cpu_to_le32(lower_32_bits(translated));
+	p->des3 = cpu_to_le32(upper_32_bits(translated));
+}
+
+static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
+{
+	struct stmmac_priv *priv = p;
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	hw->dma = dwxgmac301_dma_ops;
+	hw->dma.enable_dma_irq = tc9564_dwmac_vf_enable_dma_irq;
+	hw->dma.init_rx_chan = tc9564_dwmac_vf_init_rx_chan;
+	hw->dma.init_tx_chan = tc9564_dwmac_vf_init_tx_chan;
+	mac->dma = &hw->dma;
+
+	hw->desc = dwxgmac210_desc_ops;
+	hw->desc.set_addr = tc9564_dwmac_vf_desc_set_addr;
+	hw->desc.set_sec_addr = tc9564_dwmac_vf_desc_set_sec_addr;
+	mac->desc = &hw->desc;
+
+	priv->hw = mac;
+
+	return dwxgmac2_setup(priv);
+}
+
+static struct plat_stmmacenet_data *
+tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
+{
+	struct plat_stmmacenet_data *plat;
+
+	plat = stmmac_plat_dat_alloc(&pdev->dev);
+	if (!plat)
+		return NULL;
+
+	plat->mdio_bus_data = devm_kzalloc(&pdev->dev,
+					   sizeof(*plat->mdio_bus_data),
+					   GFP_KERNEL);
+	if (!plat->mdio_bus_data)
+		return NULL;
+
+	plat->mdio_bus_data->name = "dwmac-tc9564-vf";
+	hw->dev = &pdev->dev;
+
+	plat->bsp_priv = hw;
+	plat->core_type = DWMAC_CORE_XGMAC;
+	plat->dma_cfg->rxpbl = DEFAULT_DMA_PBL;
+	plat->dma_cfg->txpbl = DEFAULT_DMA_PBL;
+	plat->dma_cfg->pbl = DEFAULT_DMA_PBL;
+	plat->host_dma_width = 36;
+	plat->phy_interface = PHY_INTERFACE_MODE_SGMII;
+	plat->max_speed = 10000;
+	plat->mac_port_sel_speed = 10000;
+	plat->tx_queues_to_use = 8;
+	plat->rx_queues_to_use = 8;
+
+	plat->mac_setup = tc9564_dwmac_vf_mac_setup;
+
+	return plat;
+}
+
 static const struct pci_device_id tc9564_dwmac_vf_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_TOSHIBA, 0x0221) },
 	{ /* sentinel */ }
@@ -203,16 +348,21 @@ MODULE_DEVICE_TABLE(pci, tc9564_dwmac_vf_ids);
 static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 				 const struct pci_device_id *id)
 {
+	struct plat_stmmacenet_data *plat;
+	struct stmmac_resources res = {};
 	struct tc9564_vf *hw;
 	void __iomem *addr;
-	int ret, irq;
+	int ret;
 	u32 val;
 
 	hw = devm_kzalloc(&pdev->dev, sizeof(*hw), GFP_KERNEL);
 	if (!hw)
 		return -ENOMEM;
 
-	hw->dev = &pdev->dev;
+	plat = tc9564_dwmac_vf_plat_alloc(pdev, hw);
+	if (!plat)
+		return -ENOMEM;
+
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
@@ -236,6 +386,8 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	if (hw->id < TC9564_MIN_ID_VF || hw->id > TC9564_MAX_ID_VF)
 		return dev_err_probe(&pdev->dev, -EINVAL, "invalid VF ID\n");
 
+	dev_info(hw->dev, "VF:%d PF:%d\n", hw->id, hw->pf_id);
+
 	addr = pcim_iomap_region(pdev, 2, pci_name(pdev));
 	if (IS_ERR_OR_NULL(addr))
 		return dev_err_probe(&pdev->dev, PTR_ERR(addr),
@@ -248,24 +400,19 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 				     "failed mapping PCI BAR4\n");
 	hw->sfr_io = addr;
 
+	res.addr = hw->sfr_io + TC9564_MAC_BASE(hw->pf_id);
+
 	pci_set_master(pdev);
-	/* dma_set_mask_and_coherent() */
 
-	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
-	if (ret < 0)
-		return ret;
-
-	irq = pci_irq_vector(pdev, 0);
-	ret = devm_request_irq(&pdev->dev, irq, tc9564_dwmac_vf_irq_handler,
-			       IRQF_NO_SUSPEND, KBUILD_MODNAME, hw);
+	ret = tc9564_dwmac_vf_irq_init(pdev, hw, plat, &res);
 	if (ret)
 		goto error_free_irq_vector;
 
-	ret = tc9564_dwmac_vf_msi_init(hw);
+	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
 	if (ret)
-		return ret;
+		goto error_free_irq_vector;
 
-	msleep(3000); /* FIXME */
+	/* HACK */
 	tc9564_dwmac_vf_get_link_status(hw);
 
 	return 0;
@@ -276,10 +423,17 @@ error_free_irq_vector:
 	return ret;
 }
 
+static void tc9564_dwmac_vf_remove(struct pci_dev *pdev)
+{
+	stmmac_dvr_remove(&pdev->dev);
+	pci_free_irq_vectors(pdev);
+}
+
 static struct pci_driver tc9564_dwmac_vf_driver = {
 	.name 		= "dwmac-tc9564-vf",
 	.id_table	= tc9564_dwmac_vf_ids,
 	.probe		= tc9564_dwmac_vf_probe,
+	.remove		= tc9564_dwmac_vf_remove,
 };
 module_pci_driver(tc9564_dwmac_vf_driver);
 

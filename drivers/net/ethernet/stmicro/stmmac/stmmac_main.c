@@ -6563,6 +6563,9 @@ static irqreturn_t stmmac_interrupt(int irq, void *dev_id)
 	/* To handle DMA interrupts */
 	stmmac_dma_interrupt(priv);
 
+	/* Handle mbox interrutps */
+	stmmac_mbox_interrupt(irq, dev_id);
+
 	return IRQ_HANDLED;
 }
 
@@ -6607,7 +6610,9 @@ static irqreturn_t stmmac_mbox_interrupt(int irq, void *dev_id)
 	if (!priv->plat->mbox_irq_handler)
 		return IRQ_NONE;
 
-	priv->plat->mbox_irq_handler(priv->plat->bsp_priv);
+	if (priv->plat->mbox_irq_handler(priv->plat->bsp_priv))
+		return IRQ_NONE;
+
 	return IRQ_HANDLED;
 }
 
