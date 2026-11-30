@@ -84,6 +84,7 @@ struct stmmac_priv;
 /* Platfrom data for platform device structure's platform_data field */
 
 struct stmmac_mdio_bus_data {
+	const char *name;
 	u32 phy_mask;
 	u32 pcs_mask;
 	int *irqs;
