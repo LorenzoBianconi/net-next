@@ -507,7 +507,7 @@ static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
 	phylink_rx_clk_stop_block(priv->phylink);
 
 	eth_broadcast_addr(baddr);
-	stmmac_set_umac_addr(priv, priv->hw, baddr, 0);
+	//stmmac_set_umac_addr(priv, priv->hw, baddr, 0);
 	stmmac_set_umac_addr(priv, priv->hw, addr, src);
 
 	phylink_rx_clk_stop_unblock(priv->phylink);
@@ -774,8 +774,8 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 	struct tc9564_data *td;
 	struct device_node *np;
 	struct regmap *regmap;
-	u32 val;
-	int ret;
+	u32 val, max_chan;
+	int i, ret;
 
 	td = devm_kzalloc(dev, sizeof(*td), GFP_KERNEL);
 	if (!td)
@@ -838,6 +838,14 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 				     "failed to initialize stmmac resources\n");
 
 	tc9564_mac_enable(td);
+
+	max_chan = max(td->plat->tx_queues_to_use, td->plat->rx_queues_to_use);
+	for (i = 0; i < max_chan + TC9564_MAX_ID_VF; i++) {
+		val = i >= max_chan ? i + 1 - max_chan : 0;
+		regmap_update_bits(td->br_regmap, REG_RSC_MNG_CTRL_ADDR,
+				   RSC_MNG_DMA_CHAN_MASK(i),
+				   field_prep(RSC_MNG_DMA_CHAN_MASK(i), val));
+	}
 
 	ret = stmmac_dvr_probe(dev, td->plat, &td->res);
 	if (ret) {

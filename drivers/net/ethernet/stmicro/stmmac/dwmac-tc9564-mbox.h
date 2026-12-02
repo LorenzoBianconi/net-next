@@ -91,6 +91,9 @@ enum tc9564_mbox_opcode {
 #define RSC_MNG_VF_FN_MASK		GENMASK(11, 8)
 #define RSC_MNG_PF_FN_MASK		GENMASK(3, 0)
 
+#define REG_RSC_MNG_CTRL_ADDR		0x2004
+#define RSC_MNG_DMA_CHAN_MASK(_n)	GENMASK(3 + ((_n) << 2), (_n) << 2)
+
 #define REG_RSC_MNG_INT_CTRL_ADDR	0x200c
 #define RSC_MCU_IRQ_MASK		BIT(4)
 #define RSC_VF2_IRQ_MASK		BIT(3)

@@ -193,7 +193,7 @@ static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
 static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw, u32 *chan)
 {
 	/* FIXME */
-	*chan = 4 + hw->id;
+	*chan = 4 + hw->id - 1;
 
 	return 0;
 }
@@ -510,10 +510,11 @@ static void tc9564_dwmac_vf_desc_set_sec_addr(struct dma_desc *p,
 
 static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 {
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	struct net_device *dev = priv->dev;
 	u8 dma_csr_ch;
 	bool sph_en;
-	int i;
+	int i, ret;
 
 	/* DMA CSR Channel configuration */
 	dma_csr_ch = max(priv->plat->rx_queues_to_use,
@@ -541,6 +542,11 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 				    tx_q->dma_tx_phy, i);
 		stmmac_set_queue_tx_tail_ptr(priv, tx_q, i, 0);
 	}
+
+	eth_hw_addr_random(dev);
+	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
+	if (ret)
+		return ret;
 
 	stmmac_dma_operation_mode(priv);
 
@@ -595,7 +601,6 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 static int tc9564_dwmac_vf_open(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
-	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	struct stmmac_dma_conf *dma_conf;
 	int i, ret;
 
@@ -622,10 +627,6 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 
 	stmmac_init_coalesce(priv);
 	ret = stmmac_request_irq(dev);
-	if (ret)
-		goto error_stop_timers;
-
-	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
 	if (ret)
 		goto error_stop_timers;
 
