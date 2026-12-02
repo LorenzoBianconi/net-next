@@ -33,6 +33,7 @@ struct tc9564_vf {
 
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
+	struct net_device_ops ndev_ops;
 };
 
 static int tc9564_dwmac_vf_mbox_get_index(struct tc9564_vf *hw,
@@ -539,6 +540,9 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 	hw->desc.set_addr = tc9564_dwmac_vf_desc_set_addr;
 	hw->desc.set_sec_addr = tc9564_dwmac_vf_desc_set_sec_addr;
 	mac->desc = &hw->desc;
+
+	hw->ndev_ops = stmmac_netdev_ops;
+	priv->dev->netdev_ops = &hw->ndev_ops;
 
 	priv->hw = mac;
 

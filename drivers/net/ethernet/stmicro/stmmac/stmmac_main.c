@@ -162,7 +162,6 @@ static void stmmac_set_dma_operation_mode(struct stmmac_priv *priv, u32 txmode,
 static void stmmac_vlan_restore(struct stmmac_priv *priv);
 
 #ifdef CONFIG_DEBUG_FS
-static const struct net_device_ops stmmac_netdev_ops;
 static void stmmac_init_fs(struct net_device *dev);
 static void stmmac_exit_fs(struct net_device *dev);
 #endif
@@ -7604,7 +7603,7 @@ static void stmmac_get_stats64(struct net_device *dev, struct rtnl_link_stats64 
 	stats->rx_missed_errors = priv->xstats.rx_missed_cntr;
 }
 
-static const struct net_device_ops stmmac_netdev_ops = {
+const struct net_device_ops stmmac_netdev_ops = {
 	.ndo_open = stmmac_open,
 	.ndo_start_xmit = stmmac_xmit,
 	.ndo_features_check = stmmac_features_check,
@@ -7626,6 +7625,7 @@ static const struct net_device_ops stmmac_netdev_ops = {
 	.ndo_hwtstamp_get = stmmac_hwtstamp_get,
 	.ndo_hwtstamp_set = stmmac_hwtstamp_set,
 };
+EXPORT_SYMBOL_GPL(stmmac_netdev_ops);
 
 static void stmmac_reset_subtask(struct stmmac_priv *priv)
 {
@@ -8141,6 +8141,7 @@ static int __stmmac_dvr_probe(struct device *device,
 	if (!ndev)
 		return -ENOMEM;
 
+	ndev->netdev_ops = &stmmac_netdev_ops;
 	SET_NETDEV_DEV(ndev, device);
 
 	priv = netdev_priv(ndev);
@@ -8246,8 +8247,6 @@ static int __stmmac_dvr_probe(struct device *device,
 		priv->plat->dma_cfg->dche = false;
 
 	stmmac_check_ether_addr(priv);
-
-	ndev->netdev_ops = &stmmac_netdev_ops;
 
 	ndev->xdp_metadata_ops = &stmmac_xdp_metadata_ops;
 	ndev->xsk_tx_metadata_ops = &stmmac_xsk_tx_metadata_ops;
