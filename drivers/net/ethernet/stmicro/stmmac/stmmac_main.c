@@ -154,7 +154,6 @@ static irqreturn_t stmmac_msi_intr_tx(int irq, void *data);
 static irqreturn_t stmmac_msi_intr_rx(int irq, void *data);
 static void stmmac_reset_rx_queue(struct stmmac_priv *priv, u32 queue);
 static void stmmac_reset_tx_queue(struct stmmac_priv *priv, u32 queue);
-static void stmmac_reset_queues_param(struct stmmac_priv *priv);
 static void stmmac_tx_timer_arm(struct stmmac_priv *priv, u32 queue);
 static void stmmac_flush_tx_descriptors(struct stmmac_priv *priv, int queue);
 static void stmmac_set_dma_operation_mode(struct stmmac_priv *priv, u32 txmode,
@@ -312,7 +311,7 @@ static void stmmac_disable_all_queues(struct stmmac_priv *priv)
  * stmmac_enable_all_queues - Enable all queues
  * @priv: driver private structure
  */
-static void stmmac_enable_all_queues(struct stmmac_priv *priv)
+void stmmac_enable_all_queues(struct stmmac_priv *priv)
 {
 	u8 rx_queues_cnt = priv->plat->rx_queues_to_use;
 	u8 tx_queues_cnt = priv->plat->tx_queues_to_use;
@@ -334,6 +333,7 @@ static void stmmac_enable_all_queues(struct stmmac_priv *priv)
 			napi_enable(&ch->tx_napi);
 	}
 }
+EXPORT_SYMBOL_GPL(stmmac_enable_all_queues);
 
 static void stmmac_service_event_schedule(struct stmmac_priv *priv)
 {
@@ -386,9 +386,9 @@ static struct dma_desc *stmmac_get_tx_desc(struct stmmac_priv *priv,
 		return &tx_q->dma_tx[index];
 }
 
-static void stmmac_set_queue_tx_tail_ptr(struct stmmac_priv *priv,
-					 struct stmmac_tx_queue *tx_q,
-					 unsigned int chan, unsigned int index)
+void stmmac_set_queue_tx_tail_ptr(struct stmmac_priv *priv,
+				  struct stmmac_tx_queue *tx_q,
+				  unsigned int chan, unsigned int index)
 {
 	size_t desc_size;
 	u32 tx_tail_addr;
@@ -398,6 +398,7 @@ static void stmmac_set_queue_tx_tail_ptr(struct stmmac_priv *priv,
 	tx_tail_addr = tx_q->dma_tx_phy + index * desc_size;
 	stmmac_set_tx_tail_ptr(priv, priv->ioaddr, tx_tail_addr, chan);
 }
+EXPORT_SYMBOL_GPL(stmmac_set_queue_tx_tail_ptr);
 
 static size_t stmmac_get_rx_desc_size(struct stmmac_priv *priv)
 {
@@ -417,9 +418,9 @@ static struct dma_desc *stmmac_get_rx_desc(struct stmmac_priv *priv,
 		return &rx_q->dma_rx[index];
 }
 
-static void stmmac_set_queue_rx_tail_ptr(struct stmmac_priv *priv,
-					 struct stmmac_rx_queue *rx_q,
-					 unsigned int chan, unsigned int index)
+void stmmac_set_queue_rx_tail_ptr(struct stmmac_priv *priv,
+				  struct stmmac_rx_queue *rx_q,
+				  unsigned int chan, unsigned int index)
 {
 	/* This only needs to deal with normal descriptors as enhanced
 	 * descriptiors are only supported with dwmac1000 (<v4.0) which
@@ -429,6 +430,7 @@ static void stmmac_set_queue_rx_tail_ptr(struct stmmac_priv *priv,
 
 	stmmac_set_rx_tail_ptr(priv, priv->ioaddr, rx_tail_addr, chan);
 }
+EXPORT_SYMBOL_GPL(stmmac_set_queue_rx_tail_ptr);
 
 static void stmmac_set_queue_rx_buf_size(struct stmmac_priv *priv,
 					 struct stmmac_rx_queue *rx_q,
@@ -2511,8 +2513,8 @@ static int alloc_dma_desc_resources(struct stmmac_priv *priv,
  * @priv: private structure
  * @dma_conf: structure to take the dma data
  */
-static void free_dma_desc_resources(struct stmmac_priv *priv,
-				    struct stmmac_dma_conf *dma_conf)
+void free_dma_desc_resources(struct stmmac_priv *priv,
+			     struct stmmac_dma_conf *dma_conf)
 {
 	/* Release the DMA TX socket buffers */
 	free_dma_tx_desc_resources(priv, dma_conf);
@@ -2522,6 +2524,7 @@ static void free_dma_desc_resources(struct stmmac_priv *priv,
 	 */
 	free_dma_rx_desc_resources(priv, dma_conf);
 }
+EXPORT_SYMBOL_GPL(free_dma_desc_resources);
 
 /**
  *  stmmac_mac_enable_rx_queues - Enable MAC rx queues
@@ -2592,7 +2595,7 @@ static void stmmac_stop_tx_dma(struct stmmac_priv *priv, u32 chan)
 	stmmac_stop_tx(priv, priv->ioaddr, chan);
 }
 
-static void stmmac_enable_all_dma_irq(struct stmmac_priv *priv)
+void stmmac_enable_all_dma_irq(struct stmmac_priv *priv)
 {
 	u8 rx_channels_count = priv->plat->rx_queues_to_use;
 	u8 tx_channels_count = priv->plat->tx_queues_to_use;
@@ -2608,6 +2611,7 @@ static void stmmac_enable_all_dma_irq(struct stmmac_priv *priv)
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
 }
+EXPORT_SYMBOL_GPL(stmmac_enable_all_dma_irq);
 
 /**
  * stmmac_start_all_dma - start all RX and TX DMA channels
@@ -2615,7 +2619,7 @@ static void stmmac_enable_all_dma_irq(struct stmmac_priv *priv)
  * Description:
  * This starts all the RX and TX DMA channels
  */
-static void stmmac_start_all_dma(struct stmmac_priv *priv)
+void stmmac_start_all_dma(struct stmmac_priv *priv)
 {
 	u8 rx_channels_count = priv->plat->rx_queues_to_use;
 	u8 tx_channels_count = priv->plat->tx_queues_to_use;
@@ -2627,6 +2631,7 @@ static void stmmac_start_all_dma(struct stmmac_priv *priv)
 	for (chan = 0; chan < tx_channels_count; chan++)
 		stmmac_start_tx_dma(priv, chan);
 }
+EXPORT_SYMBOL_GPL(stmmac_start_all_dma);
 
 /**
  * stmmac_stop_all_dma - stop all RX and TX DMA channels
@@ -2657,7 +2662,7 @@ static void stmmac_stop_all_dma(struct stmmac_priv *priv)
  *  Description: it is used for configuring the DMA operation mode register in
  *  order to program the tx/rx DMA thresholds or Store-And-Forward mode.
  */
-static void stmmac_dma_operation_mode(struct stmmac_priv *priv)
+void stmmac_dma_operation_mode(struct stmmac_priv *priv)
 {
 	u8 rx_channels_count = priv->plat->rx_queues_to_use;
 	u8 tx_channels_count = priv->plat->tx_queues_to_use;
@@ -2717,6 +2722,7 @@ static void stmmac_dma_operation_mode(struct stmmac_priv *priv)
 				   chan, txfifosz, qmode);
 	}
 }
+EXPORT_SYMBOL_GPL(stmmac_dma_operation_mode);
 
 static void stmmac_xsk_request_timestamp(void *_priv)
 {
@@ -3369,7 +3375,7 @@ static int stmmac_prereset_configure(struct stmmac_priv *priv)
  * Some DMA parameters can be passed from the platform;
  * in case of these are not passed a default is kept for the MAC or GMAC.
  */
-static int stmmac_init_dma_engine(struct stmmac_priv *priv)
+static int stmmac_init_dma_engine(struct stmmac_priv *priv, struct net_device *dev)
 {
 	u8 rx_channels_count = priv->plat->rx_queues_to_use;
 	u8 tx_channels_count = priv->plat->tx_queues_to_use;
@@ -3488,7 +3494,7 @@ static enum hrtimer_restart stmmac_tx_timer(struct hrtimer *t)
  * timer handler and default threshold used for enabling the
  * interrupt on completion bit.
  */
-static void stmmac_init_coalesce(struct stmmac_priv *priv)
+void stmmac_init_coalesce(struct stmmac_priv *priv)
 {
 	u8 tx_channel_count = priv->plat->tx_queues_to_use;
 	u8 rx_channel_count = priv->plat->rx_queues_to_use;
@@ -3506,8 +3512,9 @@ static void stmmac_init_coalesce(struct stmmac_priv *priv)
 	for (chan = 0; chan < rx_channel_count; chan++)
 		priv->rx_coal_frames[chan] = STMMAC_RX_FRAMES;
 }
+EXPORT_SYMBOL_GPL(stmmac_init_coalesce);
 
-static void stmmac_set_rings_length(struct stmmac_priv *priv)
+void stmmac_set_rings_length(struct stmmac_priv *priv)
 {
 	u8 rx_channels_count = priv->plat->rx_queues_to_use;
 	u8 tx_channels_count = priv->plat->tx_queues_to_use;
@@ -3523,6 +3530,7 @@ static void stmmac_set_rings_length(struct stmmac_priv *priv)
 		stmmac_set_rx_ring_len(priv, priv->ioaddr,
 				       (priv->dma_conf.dma_rx_size - 1), chan);
 }
+EXPORT_SYMBOL_GPL(stmmac_set_rings_length);
 
 /**
  *  stmmac_set_tx_queue_weight - Set TX queue weight
@@ -3716,17 +3724,6 @@ static void stmmac_safety_feat_configuration(struct stmmac_priv *priv)
 	}
 }
 
-/* STM32MP25xx (dwmac v5.3) states "Do not enable time-based scheduling for
- * channels on which the TSO feature is enabled." If we have a skb for a
- * channel which has TBS enabled, fall back to software GSO.
- */
-static bool stmmac_tso_channel_permitted(struct stmmac_priv *priv,
-					 unsigned int chan)
-{
-	/* TSO and TBS cannot co-exist */
-	return !(priv->dma_conf.tx_queue[chan].tbs & STMMAC_TBS_AVAIL);
-}
-
 /**
  * stmmac_hw_setup - setup mac in a usable state.
  *  @dev : pointer to the device structure.
@@ -3761,7 +3758,7 @@ static int stmmac_hw_setup(struct net_device *dev)
 	phylink_rx_clk_stop_block(priv->phylink);
 
 	/* DMA initialization and SW reset */
-	ret = stmmac_init_dma_engine(priv);
+	ret = stmmac_init_dma_engine(priv, dev);
 	if (ret < 0) {
 		phylink_rx_clk_stop_unblock(priv->phylink);
 		netdev_err(priv->dev, "%s: DMA engine initialization failed\n",
@@ -3771,6 +3768,7 @@ static int stmmac_hw_setup(struct net_device *dev)
 
 	/* Copy the MAC addr into the HW  */
 	stmmac_set_umac_addr(priv, priv->hw, dev->dev_addr, 0);
+	/* the other are not present for VF */
 	phylink_rx_clk_stop_unblock(priv->phylink);
 
 	/* Initialize the MAC Core */
@@ -4157,7 +4155,7 @@ irq_error:
 	return ret;
 }
 
-static int stmmac_request_irq(struct net_device *dev)
+int stmmac_request_irq(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 	int ret;
@@ -4170,6 +4168,7 @@ static int stmmac_request_irq(struct net_device *dev)
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(stmmac_request_irq);
 
 /**
  *  stmmac_setup_dma_desc - Generate a dma_conf and allocate DMA queue
@@ -4180,8 +4179,8 @@ static int stmmac_request_irq(struct net_device *dev)
  *  Return value:
  *  the dma_conf allocated struct on success and an appropriate ERR_PTR on failure.
  */
-static struct stmmac_dma_conf *
-stmmac_setup_dma_desc(struct stmmac_priv *priv, unsigned int mtu)
+struct stmmac_dma_conf *stmmac_setup_dma_desc(struct stmmac_priv *priv,
+					      unsigned int mtu)
 {
 	struct stmmac_dma_conf *dma_conf;
 	int bfsize, len, ret;
@@ -4247,6 +4246,7 @@ alloc_error:
 	kfree(dma_conf);
 	return ERR_PTR(ret);
 }
+EXPORT_SYMBOL_GPL(stmmac_setup_dma_desc);
 
 /**
  *  __stmmac_open - open entry point of the driver
@@ -8602,7 +8602,7 @@ static void stmmac_reset_tx_queue(struct stmmac_priv *priv, u32 queue)
  * stmmac_reset_queues_param - reset queue parameters
  * @priv: device pointer
  */
-static void stmmac_reset_queues_param(struct stmmac_priv *priv)
+void stmmac_reset_queues_param(struct stmmac_priv *priv)
 {
 	u8 rx_cnt = priv->plat->rx_queues_to_use;
 	u8 tx_cnt = priv->plat->tx_queues_to_use;
@@ -8614,6 +8614,7 @@ static void stmmac_reset_queues_param(struct stmmac_priv *priv)
 	for (queue = 0; queue < tx_cnt; queue++)
 		stmmac_reset_tx_queue(priv, queue);
 }
+EXPORT_SYMBOL_GPL(stmmac_reset_queues_param);
 
 /**
  * stmmac_resume - resume callback

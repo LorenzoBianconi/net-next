@@ -2,6 +2,7 @@
 //Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
@@ -506,6 +507,141 @@ static void tc9564_dwmac_vf_desc_set_sec_addr(struct dma_desc *p,
 	p->des3 = cpu_to_le32(upper_32_bits(translated));
 }
 
+static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
+{
+	struct net_device *dev = priv->dev;
+	u8 dma_csr_ch;
+	bool sph_en;
+	int i;
+
+	/* DMA CSR Channel configuration */
+	dma_csr_ch = max(priv->plat->rx_queues_to_use,
+			 priv->plat->tx_queues_to_use);
+	for (i = 0; i < dma_csr_ch; i++) {
+		stmmac_init_chan(priv, priv->ioaddr, priv->plat->dma_cfg, i);
+		stmmac_disable_dma_irq(priv, priv->ioaddr, i, 1, 1);
+	}
+
+	/* DMA RX Channel Configuration */
+	for (i = 0; i < priv->plat->rx_queues_to_use; i++) {
+		struct stmmac_rx_queue *rx_q = &priv->dma_conf.rx_queue[i];
+
+		stmmac_init_rx_chan(priv, priv->ioaddr, priv->plat->dma_cfg,
+				    rx_q->dma_rx_phy, i);
+		stmmac_set_queue_rx_tail_ptr(priv, rx_q, i,
+					     rx_q->buf_alloc_num);
+	}
+
+	/* DMA TX Channel Configuration */
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
+		struct stmmac_tx_queue *tx_q = &priv->dma_conf.tx_queue[i];
+
+		stmmac_init_tx_chan(priv, priv->ioaddr, priv->plat->dma_cfg,
+				    tx_q->dma_tx_phy, i);
+		stmmac_set_queue_tx_tail_ptr(priv, tx_q, i, 0);
+	}
+
+	stmmac_dma_operation_mode(priv);
+
+	if (priv->use_riwt) {
+		for (i = 0; i < priv->plat->rx_queues_to_use; i++) {
+			if (!priv->rx_riwt[i])
+				priv->rx_riwt[i] = DEF_DMA_RIWT;
+
+			stmmac_rx_watchdog(priv, priv->ioaddr,
+					   priv->rx_riwt[i], i);
+		}
+	}
+
+	/* set TX and RX rings length */
+	stmmac_set_rings_length(priv);
+	/* enable TSO */
+	if (priv->dma_cap.tsoen && (priv->plat->flags & STMMAC_FLAG_TSO_EN)) {
+		for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
+			if (!stmmac_tso_channel_permitted(priv, i))
+				continue;
+
+			stmmac_enable_tso(priv, priv->ioaddr, true, i);
+		}
+	}
+
+	/* Enable Split Header */
+	sph_en = priv->hw->rx_csum > 0 && priv->sph_active;
+	for (i = 0; i < priv->plat->rx_queues_to_use; i++)
+		stmmac_enable_sph(priv, priv->ioaddr, sph_en, i);
+
+	/* VLAN Tag Insertion */
+	if (priv->dma_cap.vlins)
+		stmmac_enable_vlan(priv, priv->hw, STMMAC_VLAN_INSERT);
+
+	/* TBS */
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
+		struct stmmac_tx_queue *tx_q = &priv->dma_conf.tx_queue[i];
+
+		stmmac_enable_tbs(priv, priv->ioaddr,
+				  tx_q->tbs & STMMAC_TBS_AVAIL, i);
+	}
+
+	/* Configure real RX and TX queues */
+	netif_set_real_num_rx_queues(dev, priv->plat->rx_queues_to_use);
+	netif_set_real_num_tx_queues(dev, priv->plat->tx_queues_to_use);
+
+	stmmac_start_all_dma(priv);
+
+	return 0;
+}
+
+static int tc9564_dwmac_vf_open(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct stmmac_dma_conf *dma_conf;
+	int i, ret;
+
+	dma_conf = stmmac_setup_dma_desc(priv, dev->mtu);
+	if (IS_ERR(dma_conf))
+		return PTR_ERR(dma_conf);
+
+	ret = pm_runtime_resume_and_get(priv->device);
+	if (ret < 0)
+		goto error_free_dma_desc;
+
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
+		if (!(priv->dma_conf.tx_queue[i].tbs & STMMAC_TBS_EN))
+			continue;
+
+		dma_conf->tx_queue[i].tbs = priv->dma_conf.tx_queue[i].tbs;
+	}
+	memcpy(&priv->dma_conf, dma_conf, sizeof(*dma_conf));
+
+	stmmac_reset_queues_param(priv);
+	ret = tc9564_dwmac_vf_hw_setup(priv);
+	if (ret)
+		goto error_free_dma_desc;
+
+	stmmac_init_coalesce(priv);
+	ret = stmmac_request_irq(dev);
+	if (ret)
+		goto error_stop_timers;
+
+	stmmac_enable_all_queues(priv);
+	netif_carrier_on(priv->dev);
+	netif_tx_start_all_queues(priv->dev);
+	stmmac_enable_all_dma_irq(priv);
+
+	kfree(dma_conf);
+
+	return 0;
+
+error_stop_timers:
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++)
+		hrtimer_cancel(&priv->dma_conf.tx_queue[i].txtimer);
+error_free_dma_desc:
+	free_dma_desc_resources(priv, dma_conf);
+	kfree(dma_conf);
+
+	return ret;
+}
+
 static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 {
 	struct stmmac_priv *priv = p;
@@ -542,6 +678,7 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 	mac->desc = &hw->desc;
 
 	hw->ndev_ops = stmmac_netdev_ops;
+	hw->ndev_ops.ndo_open = tc9564_dwmac_vf_open;
 	priv->dev->netdev_ops = &hw->ndev_ops;
 
 	priv->hw = mac;

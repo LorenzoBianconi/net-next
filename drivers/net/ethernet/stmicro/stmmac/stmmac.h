@@ -450,6 +450,36 @@ static inline bool stmmac_xdp_is_enabled(struct stmmac_priv *priv)
 	return !!priv->xdp_prog;
 }
 
+/* STM32MP25xx (dwmac v5.3) states "Do not enable time-based scheduling for
+ * channels on which the TSO feature is enabled." If we have a skb for a
+ * channel which has TBS enabled, fall back to software GSO.
+ */
+static inline bool stmmac_tso_channel_permitted(struct stmmac_priv *priv,
+						unsigned int chan)
+{
+	/* TSO and TBS cannot co-exist */
+	return !(priv->dma_conf.tx_queue[chan].tbs & STMMAC_TBS_AVAIL);
+}
+
+struct stmmac_dma_conf * stmmac_setup_dma_desc(struct stmmac_priv *priv,
+					       unsigned int mtu);
+void stmmac_reset_queues_param(struct stmmac_priv *priv);
+void stmmac_init_coalesce(struct stmmac_priv *priv);
+int stmmac_request_irq(struct net_device *dev);
+void stmmac_enable_all_queues(struct stmmac_priv *priv);
+void stmmac_enable_all_dma_irq(struct stmmac_priv *priv);
+void free_dma_desc_resources(struct stmmac_priv *priv,
+			     struct stmmac_dma_conf *dma_conf);
+void stmmac_dma_operation_mode(struct stmmac_priv *priv);
+void stmmac_set_rings_length(struct stmmac_priv *priv);
+void stmmac_start_all_dma(struct stmmac_priv *priv);
+void stmmac_set_queue_tx_tail_ptr(struct stmmac_priv *priv,
+				  struct stmmac_tx_queue *tx_q,
+				  unsigned int chan, unsigned int index);
+void stmmac_set_queue_rx_tail_ptr(struct stmmac_priv *priv,
+				  struct stmmac_rx_queue *rx_q,
+				  unsigned int chan, unsigned int index);
+
 void stmmac_configure_cbs(struct stmmac_priv *priv);
 void stmmac_disable_rx_queue(struct stmmac_priv *priv, u32 queue);
 void stmmac_enable_rx_queue(struct stmmac_priv *priv, u32 queue);
