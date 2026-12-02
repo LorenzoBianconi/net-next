@@ -190,7 +190,7 @@ static int tc9564_dwmac_vf_get_link_status(struct tc9564_vf *hw)
 static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw, u32 *chan)
 {
 	/* FIXME */
-	*chan = 4 + hw->pf_id + hw->id;
+	*chan = 4 + hw->id;
 
 	return 0;
 }
