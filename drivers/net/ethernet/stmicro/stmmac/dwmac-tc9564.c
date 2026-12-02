@@ -17,6 +17,7 @@
 #include <linux/pcs/pcs-xpcs-regmap.h>
 #include <linux/pcs/pcs-xpcs.h>
 #include <linux/phy.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/stmmac.h>
 #include <linux/types.h>
@@ -490,6 +491,32 @@ static int tc9564_dwmac_mbox_write(struct tc9564_data *td,
 				 TC9564_MBOX_MSG_LEN(sizeof(*msg)));
 }
 
+static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
+					 enum tc9564_mbox_msg_type src,
+					 const u8 *addr)
+{
+	struct net_device *ndev = dev_get_drvdata(td->dev);
+	struct stmmac_priv *priv = netdev_priv(ndev);
+	u8 baddr[ETH_ALEN];
+	int ret;
+
+	ret = pm_runtime_resume_and_get(priv->device);
+	if (ret)
+		return ret;
+
+	phylink_rx_clk_stop_block(priv->phylink);
+
+	eth_broadcast_addr(baddr);
+	stmmac_set_umac_addr(priv, priv->hw, baddr, 0);
+	stmmac_set_umac_addr(priv, priv->hw, addr, src);
+
+	phylink_rx_clk_stop_unblock(priv->phylink);
+
+	pm_runtime_put(priv->device);
+
+	return 0;
+}
+
 static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 				  enum tc9564_mbox_msg_type src)
 {
@@ -508,21 +535,31 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 
 	switch (msg.data.tlv.type) {
 	case TC9564_MBOX_OP_VF_GET_LINK_STATUS:
-		msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
-		msg.data.tlv.type = TC9564_MBOX_OP_ACK_MSG;
-		msg.data.tlv.len = TC9564_MBOX_MSG_PHY_LINK_SIZE;
-		ret = tc9564_dwmac_mbox_write(td, &msg, src);
+		break;
+	case TC9564_MBOX_OP_ADD_MAC_ADDR: {
+		u8 addr[ETH_ALEN];
+
+		if (msg.data.tlv.len != TC9564_MBOX_OP_ADD_MAC_ADDR_LEN)
+			return -EINVAL;
+
+		ether_addr_copy(addr, msg.data.p);
+		ret = tc9564_dwmac_mbox_set_macaddr(td, src, addr);
 		if (ret)
 			return ret;
 		break;
+	}
 	case TC9564_MBOX_OP_ACK_MSG:
-		dev_info(td->dev, "DONE\n");
-		break;
+		dev_dbg(td->dev, "received ack\n");
+		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
 
-	return 0;
+	/* sending ack */
+	msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
+	msg.data.tlv.type = TC9564_MBOX_OP_ACK_MSG;
+
+	return tc9564_dwmac_mbox_write(td, &msg, src);
 }
 
 static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,

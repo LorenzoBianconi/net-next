@@ -54,6 +54,8 @@ struct tc9564_mbox_msg {
 	} data;
 };
 
+#define TC9564_MBOX_OP_ADD_MAC_ADDR_LEN		10
+
 enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_ADD_MAC_ADDR		= 0x01,
 	TC9564_MBOX_OP_SET_TX_Q_WEIGHT		= 0x02,

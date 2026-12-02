@@ -104,7 +104,7 @@ static int tc9564_dwmac_vf_mbox_write(struct tc9564_vf *hw,
 static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 				     enum tc9564_mbox_msg_type src)
 {
-	int ret, index = tc9564_dwmac_vf_mbox_get_index(hw, src);
+	int index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	void __iomem *addr = hw->sram_io;
 	struct tc9564_mbox_msg msg = {};
 
@@ -113,20 +113,18 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 
 	switch (msg.data.tlv.type) {
 	case TC9564_MBOX_OP_PHY_LINK:
-		msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
-		msg.data.tlv.type = TC9564_MBOX_OP_ACK_MSG;
-		ret = tc9564_dwmac_vf_mbox_write(hw, &msg, src);
-		if (ret)
-			return ret;
 		break;
 	case TC9564_MBOX_OP_ACK_MSG:
-		dev_info(hw->dev, "DONE\n");
-		break;
+		dev_dbg(hw->dev, "received ack\n");
+		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
 
-	return 0;
+	msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
+	msg.data.tlv.type = TC9564_MBOX_OP_ACK_MSG;
+
+	return tc9564_dwmac_vf_mbox_write(hw, &msg, src);
 }
 
 static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
@@ -176,15 +174,18 @@ static int tc9564_dwmac_vf_mbox_irq_hander(void *bsp_priv)
 	return tc9564_dwmac_vf_mbox_read(hw, src);
 }
 
-static int tc9564_dwmac_vf_get_link_status(struct tc9564_vf *hw)
+static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
 {
 	struct tc9564_mbox_msg msg = {
 		.data = {
 			.tlv = {
-				.type = TC9564_MBOX_OP_VF_GET_LINK_STATUS,
+				.type = TC9564_MBOX_OP_ADD_MAC_ADDR,
+				.len = TC9564_MBOX_OP_ADD_MAC_ADDR_LEN,
 			},
 		},
 	};
+
+	ether_addr_copy(msg.data.p, addr);
 
 	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
 }
@@ -594,6 +595,7 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 static int tc9564_dwmac_vf_open(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	struct stmmac_dma_conf *dma_conf;
 	int i, ret;
 
@@ -620,6 +622,10 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 
 	stmmac_init_coalesce(priv);
 	ret = stmmac_request_irq(dev);
+	if (ret)
+		goto error_stop_timers;
+
+	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
 	if (ret)
 		goto error_stop_timers;
 
@@ -807,9 +813,6 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
 	if (ret)
 		goto error_free_irq_vector;
-
-	/* HACK */
-	tc9564_dwmac_vf_get_link_status(hw);
 
 	return 0;
 
