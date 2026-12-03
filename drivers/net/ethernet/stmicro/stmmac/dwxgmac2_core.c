@@ -496,13 +496,14 @@ static void dwxgmac2_set_mchash(void __iomem *ioaddr, u32 *mcfilterbits,
 		writel(mcfilterbits[regs], ioaddr + XGMAC_HASH_TABLE(regs));
 }
 
-static void dwxgmac2_set_filter(struct mac_device_info *hw,
-				struct net_device *dev)
+void __dwxgmac2_set_filter(struct mac_device_info *hw,
+			   struct net_device *dev, u32 num_addr)
 {
 	void __iomem *ioaddr = (void __iomem *)dev->base_addr;
 	u32 value = readl(ioaddr + XGMAC_PACKET_FILTER);
 	int mcbitslog2 = hw->mcast_bits_log2;
 	u32 mc_filter[8];
+	u32 max_entries;
 	int i;
 
 	value &= ~(XGMAC_FILTER_PR | XGMAC_FILTER_HMC | XGMAC_FILTER_PM);
@@ -534,7 +535,10 @@ static void dwxgmac2_set_filter(struct mac_device_info *hw,
 	dwxgmac2_set_mchash(ioaddr, mc_filter, mcbitslog2);
 
 	/* Handle multiple unicast addresses */
-	if (netdev_uc_count(dev) + 1 > hw->unicast_filter_entries) {
+	num_addr = min(num_addr, XGMAC_ADDR_MAX);
+	max_entries = min(hw->unicast_filter_entries, num_addr);
+
+	if (netdev_uc_count(dev) + 1 > max_entries) {
 		value |= XGMAC_FILTER_PR;
 	} else {
 		struct netdev_hw_addr *ha;
@@ -545,13 +549,20 @@ static void dwxgmac2_set_filter(struct mac_device_info *hw,
 			reg++;
 		}
 
-		for ( ; reg < XGMAC_ADDR_MAX; reg++) {
+		for ( ; reg < num_addr; reg++) {
 			writel(0, ioaddr + XGMAC_ADDRx_HIGH(reg));
 			writel(0, ioaddr + XGMAC_ADDRx_LOW(reg));
 		}
 	}
 
 	writel(value, ioaddr + XGMAC_PACKET_FILTER);
+}
+EXPORT_SYMBOL_GPL(__dwxgmac2_set_filter);
+
+static void dwxgmac2_set_filter(struct mac_device_info *hw,
+				struct net_device *dev)
+{
+	__dwxgmac2_set_filter(hw, dev, XGMAC_ADDR_MAX);
 }
 
 static void dwxgmac2_set_mac_loopback(void __iomem *ioaddr, bool enable)
@@ -1452,6 +1463,7 @@ const struct stmmac_ops dwxgmac210_ops = {
 	.config_l4_filter = dwxgmac2_config_l4_filter,
 	.fpe_map_preemption_class = dwxgmac3_fpe_map_preemption_class,
 };
+EXPORT_SYMBOL_GPL(dwxgmac210_ops);
 
 static void dwxlgmac2_rx_queue_enable(struct mac_device_info *hw, u8 mode,
 				      u32 queue)

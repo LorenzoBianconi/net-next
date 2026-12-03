@@ -334,10 +334,17 @@ static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
  * The memory for the modified ops structures is pre-allocated as part of
  * struct tc9564_data.
  */
+static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev)
+{
+	/* Leave the slots reserved for VF MAC filters untouched */
+	__dwxgmac2_set_filter(hw, dev, TC9564_MBOX_MSG_VF0);
+}
+
 static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
 {
 	struct stmmac_priv *priv = apriv;
 	struct tc9564_data *td;
+	int ret;
 
 	td = priv->plat->bsp_priv;
 
@@ -355,7 +362,15 @@ static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
 
 	priv->hw = mac;
 
-	return dwxgmac2_setup(priv);
+	ret = dwxgmac2_setup(priv);
+	if (ret)
+		return ret;
+
+	td->mac = dwxgmac210_ops;
+	td->mac.set_filter = tc9564_set_filter;
+	mac->mac = &td->mac;
+
+	return 0;
 }
 
 static int tc9564_pcs_init(struct stmmac_priv *priv)

@@ -470,6 +470,9 @@ extern const struct stmmac_dma_ops dwxgmac210_dma_ops;
 extern const struct stmmac_dma_ops dwxgmac301_dma_ops;
 extern const struct stmmac_desc_ops dwxgmac210_desc_ops;
 
+void __dwxgmac2_set_filter(struct mac_device_info *hw,
+			   struct net_device *dev, u32 num_addr);
+
 void dwxgmac2_dma_init_chan(struct stmmac_priv *priv, void __iomem *ioaddr,
 			    struct stmmac_dma_cfg *dma_cfg, u32 chan);
 void dwxgmac2_dma_init_rx_chan(struct stmmac_priv *priv, void __iomem *ioaddr,
