@@ -543,7 +543,6 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 		stmmac_set_queue_tx_tail_ptr(priv, tx_q, i, 0);
 	}
 
-	eth_hw_addr_random(dev);
 	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
 	if (ret)
 		return ret;
@@ -804,6 +803,7 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	hw->sfr_io = addr;
 
 	res.addr = hw->sfr_io + TC9564_MAC_BASE(hw->pf_id);
+	eth_random_addr(res.mac);
 
 	pci_set_master(pdev);
 
