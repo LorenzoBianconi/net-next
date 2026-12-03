@@ -29,6 +29,7 @@
 
 #include "common.h"
 #include "dwmac-tc9564-mbox.h"
+#include "dwmac-tc9564.h"
 #include "dwxgmac2.h"
 #include "stmmac.h"
 #include "stmmac_platform.h"
@@ -334,10 +335,37 @@ static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
  * The memory for the modified ops structures is pre-allocated as part of
  * struct tc9564_data.
  */
+#define TC9564_BC_ADDR_SLOT		6
 static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev)
 {
+	static const u8 baddr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	struct stmmac_priv *priv = netdev_priv(dev);
+	u32 chan = priv->plat->rx_queues_cfg[0].chan;
+	void __iomem *ioaddr = hw->pcsr;
+	u32 bmask = BIT(0);
+	int i, ret;
+
+	tc9564_enable_da_map(ioaddr);
+
 	/* Leave the slots reserved for VF MAC filters untouched */
 	__dwxgmac2_set_filter(hw, dev, TC9564_MBOX_MSG_VF0);
+
+	/* PF unicast filters use the same DMA channel as the legacy queue */
+	for (i = 0; i < TC9564_MBOX_MSG_VF0; i++) {
+		ret = tc9564_ind_acc_write(ioaddr, i, BIT(chan));
+		if (ret)
+			netdev_warn(dev, "failed to set XDCS: %d\n", ret);
+	}
+
+	/* Duplicate broadcast traffic to the PF and all the VFs */
+	for (i = 0; i < TC9564_MAX_ID_VF; i++)
+		bmask |= BIT(TC9564_VF0_CHAN + i);
+
+	stmmac_set_umac_addr(priv, hw, baddr, TC9564_BC_ADDR_SLOT);
+
+	ret = tc9564_ind_acc_write(ioaddr, TC9564_BC_ADDR_SLOT, bmask);
+	if (ret)
+		netdev_warn(dev, "failed to set broadcast XDCS: %d\n", ret);
 }
 
 static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
@@ -516,19 +544,17 @@ static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
 {
 	struct net_device *ndev = dev_get_drvdata(td->dev);
 	struct stmmac_priv *priv = netdev_priv(ndev);
-	u8 baddr[ETH_ALEN];
 	int ret;
+
+	if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2)
+		return -EINVAL;
 
 	ret = pm_runtime_resume_and_get(priv->device);
 	if (ret)
 		return ret;
 
 	phylink_rx_clk_stop_block(priv->phylink);
-
-	eth_broadcast_addr(baddr);
-	//stmmac_set_umac_addr(priv, priv->hw, baddr, 0);
 	stmmac_set_umac_addr(priv, priv->hw, addr, src);
-
 	phylink_rx_clk_stop_unblock(priv->phylink);
 
 	pm_runtime_put(priv->device);
