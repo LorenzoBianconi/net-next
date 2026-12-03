@@ -289,6 +289,15 @@ static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
 		return;
 
 	dwxgmac2_dma_tx_mode(priv, ioaddr, mode, chan, fifosz, qmode);
+
+	/* In DCB mode the queue is scheduled as traffic class Q2TCMAP, which
+	 * dwxgmac2_dma_tx_mode() sets to the DMA channel. A zero WRR weight
+	 * would starve that TC, so program a nonzero weight for it.
+	 */
+	if (qmode == MTL_QUEUE_DCB)
+		stmmac_set_mtl_tx_queue_weight(priv, priv->hw,
+				priv->plat->tx_queues_cfg[0].weight,
+				chan);
 }
 
 static void tc9564_dwmac_vf_enable_dma_irq(struct stmmac_priv *priv,
@@ -767,6 +776,25 @@ static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
 	return 0;
 }
 
+static int tc9564_dwmac_vf_set_features(struct tc9564_vf *hw,
+					struct plat_stmmacenet_data *plat)
+{
+	u32 chan;
+
+	if (tc9564_dwmac_vf_get_chan(hw, &chan))
+		return -EINVAL;
+
+	/* TC9564 supports TX checksum insertion only on the first four queues,
+	 * and TSO depends on it. Queues above that must checksum in software.
+	 */
+	if (chan < TC9564_TX_COE_QUEUES)
+		plat->flags |= STMMAC_FLAG_TSO_EN;
+	else
+		plat->tx_queues_cfg[0].coe_unsupported = true;
+
+	return 0;
+}
+
 static struct plat_stmmacenet_data *
 tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 {
@@ -793,6 +821,10 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 	plat->force_sf_dma_mode = 1;
 	plat->tx_fifo_size = 4096;
 	plat->rx_fifo_size = 4096;
+	plat->tx_queues_cfg[0].mode_to_use = MTL_QUEUE_DCB;
+	plat->rx_queues_cfg[0].mode_to_use = MTL_QUEUE_DCB;
+	/* WRR weight for the traffic class used when the TX queue is in DCB mode */
+	plat->tx_queues_cfg[0].weight = 0x10;
 	plat->phy_interface = PHY_INTERFACE_MODE_SGMII;
 	plat->max_speed = 10000;
 	plat->mac_port_sel_speed = 10000;
@@ -869,6 +901,10 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	pci_set_master(pdev);
 
 	ret = tc9564_dwmac_vf_irq_init(pdev, hw, plat, &res);
+	if (ret)
+		goto error_free_irq_vector;
+
+	ret = tc9564_dwmac_vf_set_features(hw, plat);
 	if (ret)
 		goto error_free_irq_vector;
 

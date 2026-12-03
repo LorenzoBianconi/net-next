@@ -32,6 +32,11 @@
 #define TC9564_INDR_ACC_COM		BIT(1)
 #define TC9564_INDR_ACC_OB		BIT(0)
 
+/* Only the first four TX queues have hardware checksum insertion (and thus
+ * TSO); queues above that fall back to software checksumming.
+ */
+#define TC9564_TX_COE_QUEUES		4
+
 static inline int tc9564_ind_acc_write(void __iomem *ioaddr, u32 offset, u32 val)
 {
 	u32 ctrl;
