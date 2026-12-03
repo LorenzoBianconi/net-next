@@ -12,6 +12,7 @@
 /* MSIGEN Registers */
 #define TC9564_MSI_BASE					0xf000
 #define TC9564_MSI_PF1_OFFSET				0x0100
+
 #define TC9564_MSI_OUT_EN_ADDR(_p, _v)			\
 	(TC9564_MSI_BASE +				\
 	 TC9564_MSI_PF1_OFFSET + ((_v) * 0x0100) +	\
@@ -19,6 +20,13 @@
 #define TC9564_MSI_INT_TX(_n)				BIT(3 + (_n))
 #define TC9564_MSI_INT_RX(_n)				BIT(11 + (_n))
 #define TC9564_MSI_INT_MBOX_MASK			BIT(21)
+
+#define TC9564_MSI_MASK_SET_OFFSET			0x0008
+#define TC9564_MSI_MASK_CLR_OFFSET			0x000c
+
+#define TC9564_MSI_VECT_SET(_n)				(0x0020 + ((_n) << 2))
+#define TC9564_MSI_NUM_VECT				8
+
 #define TC9564_MAC_BASE(_n)				\
 	((_n) ? 0x48000 : 0x40000)
 
@@ -155,7 +163,9 @@ static int tc9564_dwmac_vf_mbox_irq_hander(void *bsp_priv)
 {
 	struct tc9564_vf *hw = bsp_priv;
 	enum tc9564_mbox_msg_type src;
+	void __iomem *msi_addr;
 	u32 val;
+	int ret;
 
 	val = readl(hw->br_io + REG_RSC_MNG_INT_ST_ADDR);
 	writel(RSC_ST_IRQ_STATUS_MASK, hw->br_io + REG_RSC_MNG_INT_ST_ADDR);
@@ -168,10 +178,16 @@ static int tc9564_dwmac_vf_mbox_irq_hander(void *bsp_priv)
 		else
 			src = TC9564_MBOX_MSG_PF0;
 	} else {
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
-	return tc9564_dwmac_vf_mbox_read(hw, src);
+	ret = tc9564_dwmac_vf_mbox_read(hw, src);
+out:
+	msi_addr = hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id);
+	writel(0x1, msi_addr + TC9564_MSI_MASK_CLR_OFFSET);
+
+	return ret;
 }
 
 static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
@@ -696,7 +712,8 @@ static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
 				    struct plat_stmmacenet_data *plat,
 				    struct stmmac_resources *res)
 {
-	int ret;
+	void __iomem *msi_addr;
+	int i, ret;
 
 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
 	if (ret < 0)
@@ -704,6 +721,13 @@ static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
 
 	plat->mbox_irq_handler = tc9564_dwmac_vf_mbox_irq_hander;
 	res->irq = pci_irq_vector(pdev, 0);
+
+	msi_addr = hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id);
+	writel(0, msi_addr);
+	writel(0xfffffffe, msi_addr + TC9564_MSI_MASK_SET_OFFSET);
+	writel(0x1, msi_addr + TC9564_MSI_MASK_CLR_OFFSET);
+	for (i = 0; i < TC9564_MSI_NUM_VECT; i++)
+		writel(0, msi_addr + TC9564_MSI_VECT_SET(i));
 
 	return 0;
 }
