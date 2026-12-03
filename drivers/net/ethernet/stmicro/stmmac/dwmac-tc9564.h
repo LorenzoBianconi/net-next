@@ -6,6 +6,7 @@
 #ifndef __DWMAC_TC9564_H__
 #define __DWMAC_TC9564_H__
 
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>

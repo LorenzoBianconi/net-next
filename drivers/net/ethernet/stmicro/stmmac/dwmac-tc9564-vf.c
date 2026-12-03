@@ -607,8 +607,6 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	netif_set_real_num_rx_queues(dev, priv->plat->rx_queues_to_use);
 	netif_set_real_num_tx_queues(dev, priv->plat->tx_queues_to_use);
 
-	stmmac_start_all_dma(priv);
-
 	/* Install the VF filter once its DMA channel is running */
 	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
 	if (ret)
@@ -620,9 +618,15 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	if (ret)
 		return ret;
 
-	return tc9564_ind_acc_write(priv->ioaddr,
-				    TC9564_MBOX_MSG_VF0 + hw->id - 1,
-				    BIT(chan));
+	ret = tc9564_ind_acc_write(priv->ioaddr,
+				   TC9564_MBOX_MSG_VF0 + hw->id - 1,
+				   BIT(chan));
+	if (ret)
+		return ret;
+
+	stmmac_start_all_dma(priv);
+
+	return 0;
 }
 
 static int tc9564_dwmac_vf_open(struct net_device *dev)
@@ -783,10 +787,12 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 
 	plat->bsp_priv = hw;
 	plat->core_type = DWMAC_CORE_XGMAC;
-	plat->dma_cfg->rxpbl = DEFAULT_DMA_PBL;
-	plat->dma_cfg->txpbl = DEFAULT_DMA_PBL;
-	plat->dma_cfg->pbl = DEFAULT_DMA_PBL;
+	plat->dma_cfg->pbl = 32;
+	plat->dma_cfg->pblx8 = true;
 	plat->host_dma_width = 36;
+	plat->force_sf_dma_mode = 1;
+	plat->tx_fifo_size = 4096;
+	plat->rx_fifo_size = 4096;
 	plat->phy_interface = PHY_INTERFACE_MODE_SGMII;
 	plat->max_speed = 10000;
 	plat->mac_port_sel_speed = 10000;
