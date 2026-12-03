@@ -6,6 +6,7 @@
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
+#include "dwmac-tc9564.h"
 #include "dwxgmac2.h"
 #include "stmmac.h"
 
@@ -210,7 +211,7 @@ static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
 static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw, u32 *chan)
 {
 	/* FIXME */
-	*chan = 4 + hw->id - 1;
+	*chan = TC9564_VF0_CHAN + hw->id - 1;
 
 	return 0;
 }
@@ -532,6 +533,7 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	u8 dma_csr_ch;
 	bool sph_en;
 	int i, ret;
+	u32 chan;
 
 	/* DMA CSR Channel configuration */
 	dma_csr_ch = max(priv->plat->rx_queues_to_use,
@@ -559,10 +561,6 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 				    tx_q->dma_tx_phy, i);
 		stmmac_set_queue_tx_tail_ptr(priv, tx_q, i, 0);
 	}
-
-	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
-	if (ret)
-		return ret;
 
 	stmmac_dma_operation_mode(priv);
 
@@ -611,7 +609,20 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 
 	stmmac_start_all_dma(priv);
 
-	return 0;
+	/* Install the VF filter once its DMA channel is running */
+	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
+	if (ret)
+		return ret;
+
+	tc9564_enable_da_map(priv->ioaddr);
+
+	ret = tc9564_dwmac_vf_get_chan(hw, &chan);
+	if (ret)
+		return ret;
+
+	return tc9564_ind_acc_write(priv->ioaddr,
+				    TC9564_MBOX_MSG_VF0 + hw->id - 1,
+				    BIT(chan));
 }
 
 static int tc9564_dwmac_vf_open(struct net_device *dev)
