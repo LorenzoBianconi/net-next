@@ -42,6 +42,7 @@ struct tc9564_vf {
 
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
+	struct stmmac_ops mac;
 	struct net_device_ops ndev_ops;
 };
 
@@ -664,10 +665,21 @@ error_free_dma_desc:
 	return ret;
 }
 
+/*
+ * The VF shares the MAC filter table with its PF. VF addresses are
+ * programmed by the PF through the mailbox, so the VF must never touch
+ * the shared filter registers.
+ */
+static void tc9564_dwmac_vf_set_filter(struct mac_device_info *hw,
+				       struct net_device *dev)
+{
+}
+
 static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 {
 	struct stmmac_priv *priv = p;
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	int ret;
 
 	hw->dma = dwxgmac301_dma_ops;
 	hw->dma.init_chan = tc9564_dwmac_vf_init_chan;
@@ -705,7 +717,15 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 
 	priv->hw = mac;
 
-	return dwxgmac2_setup(priv);
+	ret = dwxgmac2_setup(priv);
+	if (ret)
+		return ret;
+
+	hw->mac = dwxgmac210_ops;
+	hw->mac.set_filter = tc9564_dwmac_vf_set_filter;
+	mac->mac = &hw->mac;
+
+	return 0;
 }
 
 static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
