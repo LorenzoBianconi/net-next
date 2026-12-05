@@ -68,11 +68,12 @@ static int stmmac_adjust_time(struct ptp_clock_info *ptp, s64 delta)
 	sec = quotient;
 	nsec = reminder;
 
+	rtnl_lock();
+
 	/* If EST is enabled, disabled it before adjust ptp time. */
 	mutex_lock(&priv->est_lock);
 	if (priv->est && priv->est->enable)
-		stmmac_est_configure(priv, priv, priv->est,
-				     priv->plat->clk_ptp_rate, false);
+		stmmac_est_configure_rxc(priv, false);
 	mutex_unlock(&priv->est_lock);
 
 	write_lock_irqsave(&priv->ptp_lock, flags);
@@ -84,6 +85,8 @@ static int stmmac_adjust_time(struct ptp_clock_info *ptp, s64 delta)
 	if (priv->est && priv->est->enable)
 		__stmmac_setup_est(priv);
 	mutex_unlock(&priv->est_lock);
+
+	rtnl_unlock();
 
 	return 0;
 }
@@ -129,10 +132,11 @@ static int stmmac_set_time(struct ptp_clock_info *ptp,
 	    container_of(ptp, struct stmmac_priv, ptp_clock_ops);
 	unsigned long flags;
 
+	rtnl_lock();
+
 	mutex_lock(&priv->est_lock);
 	if (priv->est && priv->est->enable)
-		stmmac_est_configure(priv, priv, priv->est,
-				     priv->plat->clk_ptp_rate, false);
+		stmmac_est_configure_rxc(priv, false);
 
 	write_lock_irqsave(&priv->ptp_lock, flags);
 	stmmac_init_systime(priv, priv->ptpaddr, ts->tv_sec, ts->tv_nsec);
@@ -141,6 +145,8 @@ static int stmmac_set_time(struct ptp_clock_info *ptp,
 	if (priv->est && priv->est->enable)
 		__stmmac_setup_est(priv);
 	mutex_unlock(&priv->est_lock);
+
+	rtnl_unlock();
 
 	return 0;
 }

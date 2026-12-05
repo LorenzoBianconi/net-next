@@ -71,5 +71,6 @@ extern const struct stmmac_est_ops dwmac510_est_ops;
 
 int __stmmac_setup_est(struct stmmac_priv *priv);
 int stmmac_setup_est(struct stmmac_priv *priv);
+int stmmac_est_configure_rxc(struct stmmac_priv *priv, bool enable);
 
 #endif /* __STMMAC_EST_H__ */

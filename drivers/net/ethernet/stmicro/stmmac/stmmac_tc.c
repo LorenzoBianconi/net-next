@@ -10,6 +10,7 @@
 #include "dwmac4.h"
 #include "dwmac5.h"
 #include "stmmac.h"
+#include "stmmac_est.h"
 
 static void tc_fill_all_pass_entry(struct stmmac_tc_entry *entry)
 {
@@ -503,11 +504,13 @@ static int tc_add_ip4_flow(struct stmmac_priv *priv,
 	bool inv = entry->action & STMMAC_FLOW_ACTION_DROP;
 	struct flow_match_ipv4_addrs match;
 	u32 hw_match;
-	int ret;
+	int ret = 0;
 
 	/* Nothing to do here */
 	if (!dissector_uses_key(dissector, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
 		return -EINVAL;
+
+	phylink_rx_clk_stop_block(priv->phylink);
 
 	flow_rule_match_ipv4_addrs(rule, &match);
 	hw_match = ntohl(match.key->src) & ntohl(match.mask->src);
@@ -515,18 +518,17 @@ static int tc_add_ip4_flow(struct stmmac_priv *priv,
 		ret = stmmac_config_l3_filter(priv, priv->hw, entry->idx, true,
 					      false, true, inv, hw_match);
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	hw_match = ntohl(match.key->dst) & ntohl(match.mask->dst);
-	if (hw_match) {
+	if (hw_match)
 		ret = stmmac_config_l3_filter(priv, priv->hw, entry->idx, true,
 					      false, false, inv, hw_match);
-		if (ret)
-			return ret;
-	}
+out:
+	phylink_rx_clk_stop_unblock(priv->phylink);
 
-	return 0;
+	return ret;
 }
 
 static int tc_add_ports_flow(struct stmmac_priv *priv,
@@ -539,7 +541,7 @@ static int tc_add_ports_flow(struct stmmac_priv *priv,
 	struct flow_match_ports match;
 	u32 hw_match;
 	bool is_udp;
-	int ret;
+	int ret = 0;
 
 	/* Nothing to do here */
 	if (!dissector_uses_key(dissector, FLOW_DISSECTOR_KEY_PORTS))
@@ -558,12 +560,14 @@ static int tc_add_ports_flow(struct stmmac_priv *priv,
 
 	flow_rule_match_ports(rule, &match);
 
+	phylink_rx_clk_stop_block(priv->phylink);
+
 	hw_match = ntohs(match.key->src) & ntohs(match.mask->src);
 	if (hw_match) {
 		ret = stmmac_config_l4_filter(priv, priv->hw, entry->idx, true,
 					      is_udp, true, inv, hw_match);
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	hw_match = ntohs(match.key->dst) & ntohs(match.mask->dst);
@@ -571,11 +575,14 @@ static int tc_add_ports_flow(struct stmmac_priv *priv,
 		ret = stmmac_config_l4_filter(priv, priv->hw, entry->idx, true,
 					      is_udp, false, inv, hw_match);
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	entry->is_l4 = true;
-	return 0;
+out:
+	phylink_rx_clk_stop_unblock(priv->phylink);
+
+	return ret;
 }
 
 static struct stmmac_flow_entry *tc_find_flow(struct stmmac_priv *priv,
@@ -647,6 +654,7 @@ static int tc_del_flow(struct stmmac_priv *priv,
 	if (!entry || !entry->in_use)
 		return -ENOENT;
 
+	phylink_rx_clk_stop_block(priv->phylink);
 	if (entry->is_l4) {
 		ret = stmmac_config_l4_filter(priv, priv->hw, entry->idx, false,
 					      false, false, false, 0);
@@ -654,6 +662,7 @@ static int tc_del_flow(struct stmmac_priv *priv,
 		ret = stmmac_config_l3_filter(priv, priv->hw, entry->idx, false,
 					      false, false, false, 0);
 	}
+	phylink_rx_clk_stop_unblock(priv->phylink);
 
 	entry->in_use = false;
 	entry->cookie = 0;
@@ -1103,8 +1112,7 @@ static int tc_taprio_configure(struct stmmac_priv *priv,
 
 	tc_taprio_map_maxsdu_txq(priv, qopt);
 
-	ret = stmmac_est_configure(priv, priv, priv->est,
-				   priv->plat->clk_ptp_rate, true);
+	ret = stmmac_est_configure_rxc(priv, true);
 	if (ret) {
 		netdev_err(priv->dev, "failed to configure EST\n");
 		goto disable;
@@ -1126,8 +1134,7 @@ static int tc_taprio_configure(struct stmmac_priv *priv,
 disable:
 	if (priv->est) {
 		priv->est->enable = false;
-		stmmac_est_configure(priv, priv, priv->est,
-				     priv->plat->clk_ptp_rate, false);
+		stmmac_est_configure_rxc(priv, false);
 		/* Reset taprio status */
 		for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
 			priv->xstats.max_sdu_txq_drop[i] = 0;

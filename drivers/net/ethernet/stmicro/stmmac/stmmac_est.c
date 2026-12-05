@@ -80,6 +80,22 @@ static int est_configure(struct stmmac_priv *priv, struct stmmac_est *cfg,
 	return 0;
 }
 
+/*
+ * Program the EST GCL. The DesignWare core needs the receive clock while
+ * these registers are written, so the caller must hold RTNL.
+ */
+int stmmac_est_configure_rxc(struct stmmac_priv *priv, bool enable)
+{
+	int ret;
+
+	phylink_rx_clk_stop_block(priv->phylink);
+	ret = stmmac_est_configure(priv, priv, priv->est,
+				   priv->plat->clk_ptp_rate, enable);
+	phylink_rx_clk_stop_unblock(priv->phylink);
+
+	return ret;
+}
+
 int __stmmac_setup_est(struct stmmac_priv *priv)
 {
 	struct timespec64 current_time, time;
@@ -103,14 +119,11 @@ int __stmmac_setup_est(struct stmmac_priv *priv)
 	priv->est->btr[0] = (u32)time.tv_nsec;
 	priv->est->btr[1] = (u32)time.tv_sec;
 
-	err = stmmac_est_configure(priv, priv, priv->est,
-				   priv->plat->clk_ptp_rate, true);
-	if (err) {
+	err = stmmac_est_configure_rxc(priv, true);
+	if (err)
 		netdev_err(priv->dev, "failed to re-configure EST\n");
-		return err;
-	}
 
-	return 0;
+	return err;
 }
 
 int stmmac_setup_est(struct stmmac_priv *priv)
