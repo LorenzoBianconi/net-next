@@ -177,7 +177,6 @@ void __dev_set_rx_mode(struct net_device *dev);
 int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify);
 void netif_rx_mode_init(struct net_device *dev);
 void netif_rx_mode_run(struct net_device *dev);
-void netif_rx_mode_sync(struct net_device *dev);
 void netif_rx_mode_cancel_retry(struct net_device *dev);
 
 /* Events for the async netdev work, tracked in netdev->work_core_pending. */

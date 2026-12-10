@@ -1642,3 +1642,4 @@ void netif_rx_mode_sync(struct net_device *dev)
 	if (__netdev_work_core_cancel(dev, NETDEV_WORK_RX_MODE))
 		netif_rx_mode_run(dev);
 }
+EXPORT_SYMBOL_GPL(netif_rx_mode_sync);
