@@ -336,7 +336,9 @@ static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
  * struct tc9564_data.
  */
 #define TC9564_BC_ADDR_SLOT		6
-static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev)
+static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev,
+			      struct netdev_hw_addr_list *uc,
+			      struct netdev_hw_addr_list *mc)
 {
 	static const u8 baddr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 	struct stmmac_priv *priv = netdev_priv(dev);
@@ -348,7 +350,7 @@ static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev
 	tc9564_enable_da_map(ioaddr);
 
 	/* Leave the slots reserved for VF MAC filters untouched */
-	__dwxgmac2_set_filter(hw, dev, TC9564_MBOX_MSG_VF0);
+	__dwxgmac2_set_filter(hw, dev, uc, mc, TC9564_MBOX_MSG_VF0);
 
 	/* PF unicast filters use the same DMA channel as the legacy queue */
 	for (i = 0; i < TC9564_MBOX_MSG_VF0; i++) {
