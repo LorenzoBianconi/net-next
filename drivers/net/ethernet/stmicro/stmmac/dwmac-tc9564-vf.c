@@ -695,7 +695,9 @@ error_free_dma_desc:
  * the shared filter registers.
  */
 static void tc9564_dwmac_vf_set_filter(struct mac_device_info *hw,
-				       struct net_device *dev)
+				       struct net_device *dev,
+				       struct netdev_hw_addr_list *uc,
+				       struct netdev_hw_addr_list *mc)
 {
 }
 
