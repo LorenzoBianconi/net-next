@@ -6351,7 +6351,7 @@ static int stmmac_set_rx_mode_async(struct net_device *dev,
 	return 0;
 }
 
-static void stmmac_set_rx_mode(struct net_device *dev)
+void stmmac_set_rx_mode(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 
