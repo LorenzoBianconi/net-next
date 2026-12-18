@@ -565,16 +565,7 @@ static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
 	if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2)
 		return -EINVAL;
 
-	rtnl_lock();
-
-	phylink_rx_clk_stop_block(priv->phylink);
-	/* Serialize against ndo_set_rx_mode() */
-	netif_addr_lock_bh(ndev);
 	stmmac_set_umac_addr(priv, priv->hw, addr, src);
-	netif_addr_unlock_bh(ndev);
-	phylink_rx_clk_stop_unblock(priv->phylink);
-
-	rtnl_unlock();
 
 	return 0;
 }
@@ -764,6 +755,10 @@ static int tc9564_probe_config_dt(struct tc9564_data *td)
 	plat->default_an_inband = true;
 	plat->host_dma_width = 36;
 	plat->flags |= STMMAC_FLAG_MULTI_MSI_EN;
+	/* The VFs program the shared MAC through the mbox at any time, so
+	 * do not allow the PHY to stop the receive clock in LPI.
+	 */
+	plat->flags |= STMMAC_FLAG_RX_CLK_RUNS_IN_LPI;
 	for (int i = 4; i < plat->tx_queues_to_use; i++) {
 		plat->tx_queues_cfg[i].coe_unsupported = true;
 		plat->tx_queues_cfg[i].tbs_en = 1;
