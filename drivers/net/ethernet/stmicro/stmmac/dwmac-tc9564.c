@@ -537,15 +537,22 @@ static int tc9564_dwmac_mbox_write(struct tc9564_data *td,
 				   struct tc9564_mbox_msg *msg,
 				   enum tc9564_mbox_msg_type src)
 {
-	int index = tc9564_dwmac_mbox_get_index(td, src);
+	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
 	u32 offset = td->sram_offset;
 
 	if (index < 0)
 		return index;
 
+	/* The peer polls the ack, so write it after the data */
 	offset += index * sizeof(*msg);
-	return regmap_bulk_write(td->sram_regmap, offset, (u32 *)msg,
-				 TC9564_MBOX_MSG_LEN(sizeof(*msg)));
+	ret = regmap_bulk_write(td->sram_regmap, offset + sizeof(msg->ack),
+				msg->data.d,
+				TC9564_MBOX_MSG_LEN(sizeof(msg->data)));
+	if (ret)
+		return ret;
+
+	return regmap_bulk_write(td->sram_regmap, offset, msg->ack.d,
+				 TC9564_MBOX_MSG_LEN(sizeof(msg->ack)));
 }
 
 static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
