@@ -9,7 +9,6 @@
  */
 
 #include <linux/bitops.h>
-#include <linux/debugfs.h> /* REMOVE */
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/irqdomain.h>
@@ -20,10 +19,8 @@
 #include <linux/phy.h>
 #include <linux/regmap.h>
 #include <linux/rtnetlink.h>
-#include <linux/seq_file.h>
 #include <linux/stmmac.h>
 #include <linux/types.h>
-#include <linux/uaccess.h>
 #include <linux/units.h>
 
 #include <soc/toshiba/tc9564-dwmac.h>
@@ -126,7 +123,6 @@ struct tc9564_data {
 	u32 clock_count;
 
 	int id;
-	u32 dbg_off;
 
 	struct regmap *br_regmap;
 	struct regmap *sram_regmap;
@@ -701,200 +697,6 @@ static int tc9564_dwmac_vf_phy_link(struct tc9564_data *td,
 	return tc9564_dwmac_mbox_send_msg(td, &msg, src);
 }
 
-/* HACK - REMOVE */
-static int tc9564_dwmac_vf_link_set(void *data, u64 val)
-{
-	struct tc9564_data *td = data;
-
-	tc9564_dwmac_vf_phy_link(td, TC9564_MBOX_MSG_VF0);
-	tc9564_dwmac_vf_phy_link(td, TC9564_MBOX_MSG_VF1);
-	tc9564_dwmac_vf_phy_link(td, TC9564_MBOX_MSG_VF2);
-
-	return 0;
-}
-
-static int tc9564_dwmac_vf_link_get(void *data, u64 *val)
-{
-	return 0;
-}
-
-DEFINE_DEBUGFS_ATTRIBUTE(fops_vf_link, tc9564_dwmac_vf_link_get,
-			 tc9564_dwmac_vf_link_set, "%llu\n");
-
-#define TC9564_XGMAC_EXT_REG		0x140
-
-static int tc9564_regs_show(struct seq_file *s, void *unused)
-{
-	struct tc9564_data *td = s->private;
-	void __iomem *emac = td->res.addr;
-	u32 val, rsc_id, rsc_ctrl, rsc_int_ctrl, rsc_int_st;
-	int i, ret;
-
-	for (i = 0; i < 8; i++) {
-		u32 hi = readl(emac + XGMAC_ADDRx_HIGH(i));
-		u32 lo = readl(emac + XGMAC_ADDRx_LOW(i));
-
-		seq_printf(s, "ADDR%d_HIGH: 0x%08x AE=%u DCS=%u\n", i, hi,
-			   !!(hi & XGMAC_AE),
-			   (u32)FIELD_GET(XGMAC_DCS, hi));
-		seq_printf(s, "ADDR%d_LOW : 0x%08x\n", i, lo);
-	}
-
-	val = readl(emac + XGMAC_RXQ_CTRL0);
-	seq_printf(s, "RXQ_CTRL0 : 0x%08x", val);
-	for (i = 0; i < 7; i++)
-		seq_printf(s, " RXQEN[%d]=%u", i,
-			   (val >> XGMAC_RXQEN_SHIFT(i)) & 0x3);
-	seq_putc(s, '\n');
-
-	seq_printf(s, "RXQ_CTRL1 : 0x%08x\n", readl(emac + XGMAC_RXQ_CTRL1));
-	seq_printf(s, "RXQ_CTRL2 : 0x%08x\n", readl(emac + XGMAC_RXQ_CTRL2));
-	seq_printf(s, "RXQ_CTRL3 : 0x%08x\n", readl(emac + XGMAC_RXQ_CTRL3));
-
-	val = readl(emac + XGMAC_PACKET_FILTER);
-	seq_printf(s, "PKT_FILTER: 0x%08x PR=%u HMC=%u PM=%u PCF=%u HPF=%u VTFE=%u IPFE=%u RA=%u\n",
-		   val, !!(val & XGMAC_FILTER_PR), !!(val & XGMAC_FILTER_HMC),
-		   !!(val & XGMAC_FILTER_PM), !!(val & XGMAC_FILTER_PCF),
-		   !!(val & XGMAC_FILTER_HPF), !!(val & XGMAC_FILTER_VTFE),
-		   !!(val & XGMAC_FILTER_IPFE), !!(val & XGMAC_FILTER_RA));
-
-	val = readl(emac + TC9564_XGMAC_EXT_REG);
-	seq_printf(s, "EXT(0x140): 0x%08x DDS=%u\n", val, !!(val & BIT(7)));
-
-	val = readl(emac + XGMAC_DMA_CH_RX_CONTROL(4));
-	seq_printf(s, "DMA_CH4_RXCTRL   : 0x%08x RXST=%u\n", val,
-		   !!(val & XGMAC_RXST));
-	seq_printf(s, "DMA_CH4_RXTAIL   : 0x%08x\n",
-		   readl(emac + XGMAC_DMA_CH_RxDESC_TAIL_LPTR(4)));
-	seq_printf(s, "DMA_CH4_RXRINGLEN: 0x%08x\n",
-		   readl(emac + XGMAC_DMA_CH_RxDESC_RING_LEN(4)));
-	seq_printf(s, "DMA_CH4_INT_EN   : 0x%08x\n",
-		   readl(emac + XGMAC_DMA_CH_INT_EN(4)));
-	seq_printf(s, "DMA_CH4_STATUS   : 0x%08x\n",
-		   readl(emac + XGMAC_DMA_CH_STATUS(4)));
-
-	ret = regmap_read(td->br_regmap, REG_RSC_MNG_ID_ADDR, &rsc_id);
-	if (ret)
-		goto out_rsc;
-	ret = regmap_read(td->br_regmap, REG_RSC_MNG_CTRL_ADDR, &rsc_ctrl);
-	if (ret)
-		goto out_rsc;
-	ret = regmap_read(td->br_regmap, REG_RSC_MNG_INT_CTRL_ADDR,
-			  &rsc_int_ctrl);
-	if (ret)
-		goto out_rsc;
-	ret = regmap_read(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR, &rsc_int_st);
-	if (ret)
-		goto out_rsc;
-
-	seq_printf(s, "RSC_ID     : 0x%08x type=%u pf=%u vf=%u\n", rsc_id,
-		   !!(rsc_id & RSC_MNG_FN_TYPE_MASK),
-		   (u32)FIELD_GET(RSC_MNG_PF_FN_MASK, rsc_id),
-		   (u32)FIELD_GET(RSC_MNG_VF_FN_MASK, rsc_id));
-	seq_printf(s, "RSC_CTRL   : 0x%08x", rsc_ctrl);
-	for (i = 0; i < 7; i++)
-		seq_printf(s, " CH[%d]=%u", i, (rsc_ctrl >> (i << 2)) & 0xf);
-	seq_putc(s, '\n');
-	seq_printf(s, "RSC_INT_CTL: 0x%08x\n", rsc_int_ctrl);
-	seq_printf(s, "RSC_INT_ST : 0x%08x\n", rsc_int_st);
-
-	return 0;
-
-out_rsc:
-	seq_printf(s, "RSC regs   : error %d\n", ret);
-
-	return 0;
-}
-
-static int tc9564_regs_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, tc9564_regs_show, inode->i_private);
-}
-
-static const struct file_operations tc9564_regs_fops = {
-	.owner		= THIS_MODULE,
-	.open		= tc9564_regs_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
-};
-
-static int tc9564_peek_get(void *data, u64 *val)
-{
-	struct tc9564_data *td = data;
-
-	*val = readl(td->res.addr + td->dbg_off);
-
-	return 0;
-}
-
-static int tc9564_peek_set(void *data, u64 val)
-{
-	struct tc9564_data *td = data;
-
-	if ((val & 0x3) || val >= 0x10000)
-		return -EINVAL;
-
-	td->dbg_off = val;
-
-	return 0;
-}
-
-DEFINE_DEBUGFS_ATTRIBUTE(fops_peek, tc9564_peek_get, tc9564_peek_set,
-			 "0x%08llx\n");
-
-static ssize_t tc9564_poke_write(struct file *file, const char __user *ubuf,
-				 size_t count, loff_t *ppos)
-{
-	struct tc9564_data *td = file->private_data;
-	char buf[64];
-	u32 off, val;
-
-	if (*ppos != 0 || count >= sizeof(buf))
-		return -EINVAL;
-
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-
-	buf[count] = '\0';
-
-	if (sscanf(buf, "%x %x", &off, &val) != 2)
-		return -EINVAL;
-
-	if ((off & 0x3) || off >= 0x10000)
-		return -EINVAL;
-
-	writel(val, td->res.addr + off);
-	*ppos += count;
-
-	return count;
-}
-
-static const struct file_operations tc9564_poke_fops = {
-	.owner		= THIS_MODULE,
-	.open		= simple_open,
-	.write		= tc9564_poke_write,
-	.llseek		= noop_llseek,
-};
-
-static void tc9564_dwmac_alloc_debugfs(struct tc9564_data *td)
-{
-	char name[32];
-	struct dentry *dir;
-
-	snprintf(name, sizeof(name), "tc9564-pf%d", td->id);
-	debugfs_lookup_and_remove(name, NULL);
-
-	dir = debugfs_create_dir(name, NULL);
-	if (IS_ERR_OR_NULL(dir))
-		return;
-
-	debugfs_create_file_unsafe("link", 0600, dir, td, &fops_vf_link);
-	debugfs_create_file("regs", 0444, dir, td, &tc9564_regs_fops);
-	debugfs_create_file("peek", 0600, dir, td, &fops_peek);
-	debugfs_create_file("poke", 0600, dir, td, &tc9564_poke_fops);
-}
-
 static int tc9564_probe_config_dt(struct tc9564_data *td)
 {
 	struct platform_device *pdev = to_platform_device(td->dev);
@@ -1106,9 +908,6 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 			goto err_dvr_remove;
 		}
 	}
-
-	/* HACK - REMOVE */
-	tc9564_dwmac_alloc_debugfs(td);
 
 	return 0;
 
