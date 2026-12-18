@@ -22,8 +22,6 @@
 #define TC9564_MBOX_MSG_SIZE		(TC9564_MBOX_DATA_SIZE + \
 					 TC9564_MBOX_ACK_SIZE)
 
-#define TC9564_VF0_CHAN			4
-
 enum tc9564_mbox_msg_type {
 	TC9564_MBOX_MSG_MCU = 0,
 	TC9564_MBOX_MSG_PF0,
@@ -57,6 +55,7 @@ struct tc9564_mbox_msg {
 };
 
 #define TC9564_MBOX_OP_ADD_MAC_ADDR_LEN		10
+#define TC9564_MBOX_OP_GET_DMA_CHAN_LEN		1
 
 enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_ADD_MAC_ADDR		= 0x01,
@@ -85,6 +84,7 @@ enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_SETUP_ETF		= 0x30,
 	TC9564_MBOX_OP_FLR			= 0x33,
 	TC9564_MBOX_OP_DMA_ERR			= 0x34,
+	TC9564_MBOX_OP_GET_DMA_CHAN		= 0x35,
 	TC9564_MBOX_OP_ACK_MSG			= 0xff,
 };
 
@@ -95,6 +95,7 @@ enum tc9564_mbox_opcode {
 
 #define REG_RSC_MNG_CTRL_ADDR		0x2004
 #define RSC_MNG_DMA_CHAN_MASK(_n)	GENMASK(3 + ((_n) << 2), (_n) << 2)
+#define RSC_MNG_MAX_DMA_CHAN		8
 
 #define REG_RSC_MNG_INT_CTRL_ADDR	0x200c
 #define RSC_MCU_IRQ_MASK		BIT(4)

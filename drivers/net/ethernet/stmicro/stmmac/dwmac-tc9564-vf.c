@@ -41,6 +41,7 @@ struct tc9564_vf {
 
 	int id;
 	int pf_id;
+	u32 chan;
 
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
@@ -125,6 +126,15 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	switch (msg.data.tlv.type) {
 	case TC9564_MBOX_OP_PHY_LINK:
 		break;
+	case TC9564_MBOX_OP_GET_DMA_CHAN:
+		/* PF reply to our request, carried by the ack */
+		if (msg.ack.tlv.type != TC9564_MBOX_REPLY_ACK ||
+		    msg.data.tlv.len != TC9564_MBOX_OP_GET_DMA_CHAN_LEN ||
+		    msg.data.p[0] >= RSC_MNG_MAX_DMA_CHAN)
+			return -EINVAL;
+
+		hw->chan = msg.data.p[0];
+		return 0;
 	case TC9564_MBOX_OP_ACK_MSG:
 		dev_dbg(hw->dev, "received ack\n");
 		return 0;
@@ -211,12 +221,25 @@ static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
 	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
 }
 
-static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw, u32 *chan)
+static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw)
 {
-	/* FIXME */
-	*chan = TC9564_VF0_CHAN + hw->id - 1;
+	struct tc9564_mbox_msg msg = {
+		.data = {
+			.tlv = {
+				.type = TC9564_MBOX_OP_GET_DMA_CHAN,
+			},
+		},
+	};
+	int ret;
 
-	return 0;
+	ret = tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
+	if (ret == -ETIMEDOUT) /* the PF driver is not loaded yet */
+		return -EPROBE_DEFER;
+	if (ret)
+		return ret;
+
+	/* no reply from the PF, channel 0 always belongs to the PF */
+	return hw->chan ? 0 : -EOPNOTSUPP;
 }
 
 static void tc9564_dwmac_vf_init_chan(struct stmmac_priv *priv,
@@ -226,10 +249,7 @@ static void tc9564_dwmac_vf_init_chan(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_init_chan(priv, ioaddr, dma_cfg, chan);
+	dwxgmac2_dma_init_chan(priv, ioaddr, dma_cfg, hw->chan);
 }
 
 static void tc9564_dwmac_vf_init_rx_chan(struct stmmac_priv *priv,
@@ -240,15 +260,12 @@ static void tc9564_dwmac_vf_init_rx_chan(struct stmmac_priv *priv,
 	u64 translated = phy + TC9564_SLV00_SRC_ADDR;
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_init_rx_chan(priv, ioaddr, dma_cfg, phy, chan);
+	dwxgmac2_dma_init_rx_chan(priv, ioaddr, dma_cfg, phy, hw->chan);
 
 	writel(upper_32_bits(translated),
-	       ioaddr + XGMAC_DMA_CH_RxDESC_HADDR(chan));
+	       ioaddr + XGMAC_DMA_CH_RxDESC_HADDR(hw->chan));
 	writel(lower_32_bits(translated),
-	       ioaddr + XGMAC_DMA_CH_RxDESC_LADDR(chan));
+	       ioaddr + XGMAC_DMA_CH_RxDESC_LADDR(hw->chan));
 }
 
 static void tc9564_dwmac_vf_init_tx_chan(struct stmmac_priv *priv,
@@ -259,15 +276,12 @@ static void tc9564_dwmac_vf_init_tx_chan(struct stmmac_priv *priv,
 	u64 translated = phy + TC9564_SLV00_SRC_ADDR;
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_init_tx_chan(priv, ioaddr, dma_cfg, phy, chan);
+	dwxgmac2_dma_init_tx_chan(priv, ioaddr, dma_cfg, phy, hw->chan);
 
 	writel(upper_32_bits(translated),
-	       ioaddr + XGMAC_DMA_CH_TxDESC_HADDR(chan));
+	       ioaddr + XGMAC_DMA_CH_TxDESC_HADDR(hw->chan));
 	writel(lower_32_bits(translated),
-	       ioaddr + XGMAC_DMA_CH_TxDESC_LADDR(chan));
+	       ioaddr + XGMAC_DMA_CH_TxDESC_LADDR(hw->chan));
 }
 
 static void c9564_dwmac_vf_dma_rx_mode(struct stmmac_priv *priv,
@@ -276,10 +290,7 @@ static void c9564_dwmac_vf_dma_rx_mode(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_rx_mode(priv, ioaddr, mode, chan, fifosz, qmode);
+	dwxgmac2_dma_rx_mode(priv, ioaddr, mode, hw->chan, fifosz, qmode);
 }
 
 static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
@@ -288,10 +299,7 @@ static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_tx_mode(priv, ioaddr, mode, chan, fifosz, qmode);
+	dwxgmac2_dma_tx_mode(priv, ioaddr, mode, hw->chan, fifosz, qmode);
 
 	/* In DCB mode the queue is scheduled as traffic class Q2TCMAP, which
 	 * dwxgmac2_dma_tx_mode() sets to the DMA channel. A zero WRR weight
@@ -300,7 +308,7 @@ static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
 	if (qmode == MTL_QUEUE_DCB)
 		stmmac_set_mtl_tx_queue_weight(priv, priv->hw,
 				priv->plat->tx_queues_cfg[0].weight,
-				chan);
+				hw->chan);
 }
 
 static void tc9564_dwmac_vf_enable_dma_irq(struct stmmac_priv *priv,
@@ -310,15 +318,12 @@ static void tc9564_dwmac_vf_enable_dma_irq(struct stmmac_priv *priv,
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	u32 val;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
 	val = readl(hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id)) |
 	      TC9564_MSI_INT_MBOX_MASK;
 	if (tx)
-		val |= TC9564_MSI_INT_TX(chan);
+		val |= TC9564_MSI_INT_TX(hw->chan);
 	if (rx)
-		val |= TC9564_MSI_INT_RX(chan);
+		val |= TC9564_MSI_INT_RX(hw->chan);
 	writel(val, hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
 }
 
@@ -329,14 +334,11 @@ static void tc9564_dwmac_vf_disable_dma_irq(struct stmmac_priv *priv,
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	u32 val;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
 	val = readl(hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
 	if (tx)
-		val &= ~TC9564_MSI_INT_TX(chan);
+		val &= ~TC9564_MSI_INT_TX(hw->chan);
 	if (rx)
-		val &= ~TC9564_MSI_INT_RX(chan);
+		val &= ~TC9564_MSI_INT_RX(hw->chan);
 	val &= ~TC9564_MSI_INT_MBOX_MASK;
 
 	writel(val, hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
@@ -347,10 +349,7 @@ static void tc9564_dwmac_vf_dma_start_tx(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_start_tx(priv, ioaddr, chan);
+	dwxgmac2_dma_start_tx(priv, ioaddr, hw->chan);
 }
 
 static void tc9564_dwmac_vf_dma_stop_tx(struct stmmac_priv *priv,
@@ -358,10 +357,7 @@ static void tc9564_dwmac_vf_dma_stop_tx(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_stop_tx(priv, ioaddr, chan);
+	dwxgmac2_dma_stop_tx(priv, ioaddr, hw->chan);
 }
 
 static void tc9564_dwmac_vf_dma_start_rx(struct stmmac_priv *priv,
@@ -369,10 +365,7 @@ static void tc9564_dwmac_vf_dma_start_rx(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_start_rx(priv, ioaddr, chan);
+	dwxgmac2_dma_start_rx(priv, ioaddr, hw->chan);
 }
 
 static void tc9564_dwmac_vf_dma_stop_rx(struct stmmac_priv *priv,
@@ -380,10 +373,7 @@ static void tc9564_dwmac_vf_dma_stop_rx(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_dma_stop_rx(priv, ioaddr, chan);
+	dwxgmac2_dma_stop_rx(priv, ioaddr, hw->chan);
 }
 
 static int tc9564_dwmac_vf_dma_interrupt(struct stmmac_priv *priv,
@@ -393,10 +383,7 @@ static int tc9564_dwmac_vf_dma_interrupt(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return 0;
-
-	return dwxgmac2_dma_interrupt(priv, ioaddr, x, chan, dir);
+	return dwxgmac2_dma_interrupt(priv, ioaddr, x, hw->chan, dir);
 }
 
 static void tc9564_dwmac_vf_rx_watchdog(struct stmmac_priv *priv,
@@ -405,10 +392,7 @@ static void tc9564_dwmac_vf_rx_watchdog(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	writel(riwt & XGMAC_RWT, ioaddr + XGMAC_DMA_CH_Rx_WATCHDOG(chan));
+	writel(riwt & XGMAC_RWT, ioaddr + XGMAC_DMA_CH_Rx_WATCHDOG(hw->chan));
 }
 
 static void tc9564_dwmac_vf_set_tx_ring_len(struct stmmac_priv *priv,
@@ -417,10 +401,7 @@ static void tc9564_dwmac_vf_set_tx_ring_len(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	writel(len, ioaddr + XGMAC_DMA_CH_TxDESC_RING_LEN(chan));
+	writel(len, ioaddr + XGMAC_DMA_CH_TxDESC_RING_LEN(hw->chan));
 }
 
 static void tc9564_dwmac_vf_set_rx_ring_len(struct stmmac_priv *priv,
@@ -430,11 +411,8 @@ static void tc9564_dwmac_vf_set_rx_ring_len(struct stmmac_priv *priv,
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	u32 val = FIELD_PREP(XGMAC_RDRL, len);
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
 	val |= FIELD_PREP(XGMAC_OWRQ, 3);
-	writel(val, ioaddr + XGMAC_DMA_CH_RxDESC_RING_LEN(chan));
+	writel(val, ioaddr + XGMAC_DMA_CH_RxDESC_RING_LEN(hw->chan));
 }
 
 static void tc9564_dwmac_vf_set_rx_tail_ptr(struct stmmac_priv *priv,
@@ -443,10 +421,7 @@ static void tc9564_dwmac_vf_set_rx_tail_ptr(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	writel(ptr, ioaddr + XGMAC_DMA_CH_RxDESC_TAIL_LPTR(chan));
+	writel(ptr, ioaddr + XGMAC_DMA_CH_RxDESC_TAIL_LPTR(hw->chan));
 }
 
 static void tc9564_dwmac_vf_set_tx_tail_ptr(struct stmmac_priv *priv,
@@ -455,10 +430,7 @@ static void tc9564_dwmac_vf_set_tx_tail_ptr(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	writel(ptr, ioaddr + XGMAC_DMA_CH_TxDESC_TAIL_LPTR(chan));
+	writel(ptr, ioaddr + XGMAC_DMA_CH_TxDESC_TAIL_LPTR(hw->chan));
 }
 
 static void tc9564_dwmac_vf_enable_tso(struct stmmac_priv *priv,
@@ -467,10 +439,7 @@ static void tc9564_dwmac_vf_enable_tso(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_enable_tso(priv, ioaddr, enable, chan);
+	dwxgmac2_enable_tso(priv, ioaddr, enable, hw->chan);
 }
 
 static void tc9564_dwmac_vf_qmode(struct stmmac_priv *priv,
@@ -478,10 +447,7 @@ static void tc9564_dwmac_vf_qmode(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_qmode(priv, ioaddr, chan, qmode);
+	dwxgmac2_qmode(priv, ioaddr, hw->chan, qmode);
 }
 
 static void tc9564_dwmac_vf_set_bfsize(struct stmmac_priv *priv,
@@ -490,10 +456,7 @@ static void tc9564_dwmac_vf_set_bfsize(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_set_bfsize(priv, ioaddr, bfsize, chan);
+	dwxgmac2_set_bfsize(priv, ioaddr, bfsize, hw->chan);
 }
 
 static void tc9564_dwmac_vf_enable_sph(struct stmmac_priv *priv,
@@ -502,10 +465,7 @@ static void tc9564_dwmac_vf_enable_sph(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return;
-
-	dwxgmac2_enable_sph(priv, ioaddr, enable, chan);
+	dwxgmac2_enable_sph(priv, ioaddr, enable, hw->chan);
 }
 
 static int tc9564_dwmac_vf_enable_tbs(struct stmmac_priv *priv,
@@ -514,10 +474,7 @@ static int tc9564_dwmac_vf_enable_tbs(struct stmmac_priv *priv,
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return -EINVAL;
-
-	return dwxgmac2_enable_tbs(priv, ioaddr, enable, chan);
+	return dwxgmac2_enable_tbs(priv, ioaddr, enable, hw->chan);
 }
 
 static void tc9564_dwmac_vf_desc_set_addr(struct dma_desc *p, dma_addr_t addr)
@@ -545,7 +502,6 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	u8 dma_csr_ch;
 	bool sph_en;
 	int i, ret;
-	u32 chan;
 
 	/* DMA CSR Channel configuration */
 	dma_csr_ch = max(priv->plat->rx_queues_to_use,
@@ -626,13 +582,9 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 
 	tc9564_enable_da_map(priv->ioaddr);
 
-	ret = tc9564_dwmac_vf_get_chan(hw, &chan);
-	if (ret)
-		return ret;
-
 	ret = tc9564_ind_acc_write(priv->ioaddr,
 				   TC9564_MBOX_MSG_VF0 + hw->id - 1,
-				   BIT(chan));
+				   BIT(hw->chan));
 	if (ret)
 		return ret;
 
@@ -780,23 +732,16 @@ static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
 	return 0;
 }
 
-static int tc9564_dwmac_vf_set_features(struct tc9564_vf *hw,
-					struct plat_stmmacenet_data *plat)
+static void tc9564_dwmac_vf_set_features(struct tc9564_vf *hw,
+					 struct plat_stmmacenet_data *plat)
 {
-	u32 chan;
-
-	if (tc9564_dwmac_vf_get_chan(hw, &chan))
-		return -EINVAL;
-
 	/* TC9564 supports TX checksum insertion only on the first four queues,
 	 * and TSO depends on it. Queues above that must checksum in software.
 	 */
-	if (chan < TC9564_TX_COE_QUEUES)
+	if (hw->chan < TC9564_TX_COE_QUEUES)
 		plat->flags |= STMMAC_FLAG_TSO_EN;
 	else
 		plat->tx_queues_cfg[0].coe_unsupported = true;
-
-	return 0;
 }
 
 static struct plat_stmmacenet_data *
@@ -899,6 +844,13 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 				     "failed mapping PCI BAR4\n");
 	hw->sfr_io = addr;
 
+	ret = tc9564_dwmac_vf_get_chan(hw);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to get the VF DMA channel\n");
+
+	dev_info(hw->dev, "DMA channel: %u\n", hw->chan);
+
 	res.addr = hw->sfr_io + TC9564_MAC_BASE(hw->pf_id);
 	eth_random_addr(res.mac);
 
@@ -908,9 +860,7 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	if (ret)
 		goto error_free_irq_vector;
 
-	ret = tc9564_dwmac_vf_set_features(hw, plat);
-	if (ret)
-		goto error_free_irq_vector;
+	tc9564_dwmac_vf_set_features(hw, plat);
 
 	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
 	if (ret)
