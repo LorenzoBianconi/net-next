@@ -618,12 +618,12 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 	stmmac_reset_queues_param(priv);
 	ret = tc9564_dwmac_vf_hw_setup(priv);
 	if (ret)
-		goto error_free_dma_desc;
+		goto error_runtime_pm;
 
 	stmmac_init_coalesce(priv);
 	ret = stmmac_request_irq(dev);
 	if (ret)
-		goto error_stop_timers;
+		goto error_stop_dma;
 
 	stmmac_enable_all_queues(priv);
 	netif_carrier_on(priv->dev);
@@ -634,9 +634,15 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 
 	return 0;
 
-error_stop_timers:
-	for (i = 0; i < priv->plat->tx_queues_to_use; i++)
+error_stop_dma:
+	for (i = 0; i < priv->plat->rx_queues_to_use; i++)
+		stmmac_stop_rx(priv, priv->ioaddr, i);
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
+		stmmac_stop_tx(priv, priv->ioaddr, i);
 		hrtimer_cancel(&priv->dma_conf.tx_queue[i].txtimer);
+	}
+error_runtime_pm:
+	pm_runtime_put(priv->device);
 error_free_dma_desc:
 	free_dma_desc_resources(priv, dma_conf);
 	kfree(dma_conf);
