@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
+#include <linux/interrupt.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <soc/toshiba/tc9564-dwmac.h>
@@ -161,13 +162,13 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 	return tc9564_dwmac_vf_mbox_read(hw, src);
 }
 
-static int tc9564_dwmac_vf_mbox_irq_hander(void *bsp_priv)
+static irqreturn_t tc9564_dwmac_vf_mbox_irq_handler(int irq, void *data)
 {
-	struct tc9564_vf *hw = bsp_priv;
 	enum tc9564_mbox_msg_type src;
+	irqreturn_t ret = IRQ_HANDLED;
+	struct tc9564_vf *hw = data;
 	void __iomem *msi_addr;
 	u32 val;
-	int ret;
 
 	val = readl(hw->br_io + REG_RSC_MNG_INT_ST_ADDR);
 	writel(RSC_ST_IRQ_STATUS_MASK, hw->br_io + REG_RSC_MNG_INT_ST_ADDR);
@@ -180,12 +181,14 @@ static int tc9564_dwmac_vf_mbox_irq_hander(void *bsp_priv)
 		else
 			src = TC9564_MBOX_MSG_PF0;
 	} else {
-		ret = -EINVAL;
+		ret = IRQ_NONE;
 		goto out;
 	}
 
-	ret = tc9564_dwmac_vf_mbox_read(hw, src);
+	if (tc9564_dwmac_vf_mbox_read(hw, src))
+		dev_dbg(hw->dev, "failed to process mbox msg from %d\n", src);
 out:
+	/* Unmask the MSI vector, it is run for every interrupt on the line */
 	msi_addr = hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id);
 	writel(0x1, msi_addr + TC9564_MSI_MASK_CLR_OFFSET);
 
@@ -765,7 +768,6 @@ static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
 	if (ret < 0)
 		return ret;
 
-	plat->mbox_irq_handler = tc9564_dwmac_vf_mbox_irq_hander;
 	res->irq = pci_irq_vector(pdev, 0);
 
 	msi_addr = hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id);
@@ -914,8 +916,21 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	if (ret)
 		goto error_free_irq_vector;
 
+	/* The mbox handler is requested for the whole device lifetime and
+	 * shares the MSI vector with the stmmac core (IRQF_SHARED) which
+	 * requests it in ndo_open().
+	 */
+	ret = request_irq(res.irq, tc9564_dwmac_vf_mbox_irq_handler,
+			  IRQF_SHARED, "tc9564-vf-mbox", hw);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "failed to request mbox irq\n");
+		goto error_dvr_remove;
+	}
+
 	return 0;
 
+error_dvr_remove:
+	stmmac_dvr_remove(&pdev->dev);
 error_free_irq_vector:
 	pci_free_irq_vectors(pdev);
 
@@ -924,6 +939,10 @@ error_free_irq_vector:
 
 static void tc9564_dwmac_vf_remove(struct pci_dev *pdev)
 {
+	struct net_device *ndev = dev_get_drvdata(&pdev->dev);
+	struct stmmac_priv *priv = netdev_priv(ndev);
+
+	free_irq(pci_irq_vector(pdev, 0), priv->plat->bsp_priv);
 	stmmac_dvr_remove(&pdev->dev);
 	pci_free_irq_vectors(pdev);
 }
