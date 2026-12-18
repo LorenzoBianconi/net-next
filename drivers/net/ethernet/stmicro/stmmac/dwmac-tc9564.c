@@ -1073,10 +1073,13 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 	/* The mbox IRQ is owned by the glue driver and requested for the
 	 * whole device lifetime since the IRQ thread needs to grab RTNL and
 	 * the stmmac core frees its IRQs with RTNL held (ndo_stop, MTU
-	 * change, XDP). Do not let the stmmac core request it in ndo_open().
+	 * change, XDP).
 	 */
-	td->mbox_irq = td->res.mbox_irq;
-	td->res.mbox_irq = 0;
+	td->mbox_irq = platform_get_irq_byname_optional(pdev, "mbox");
+	if (td->mbox_irq == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (td->mbox_irq < 0)
+		dev_info(dev, "mbox IRQ not found\n");
 
 	tc9564_mac_enable(td);
 

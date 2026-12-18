@@ -149,7 +149,6 @@ static irqreturn_t stmmac_interrupt(int irq, void *dev_id);
 /* For MSI interrupts handling */
 static irqreturn_t stmmac_mac_interrupt(int irq, void *dev_id);
 static irqreturn_t stmmac_safety_interrupt(int irq, void *dev_id);
-static irqreturn_t stmmac_mbox_interrupt(int irq, void *dev_id);
 static irqreturn_t stmmac_msi_intr_tx(int irq, void *data);
 static irqreturn_t stmmac_msi_intr_rx(int irq, void *data);
 static void stmmac_reset_rx_queue(struct stmmac_priv *priv, u32 queue);
@@ -3904,10 +3903,6 @@ static void stmmac_free_irq(struct net_device *dev,
 	case REQ_IRQ_ERR_WOL:
 		free_irq(dev->irq, dev);
 		fallthrough;
-	case REQ_IRQ_ERR_MBOX:
-		if (priv->mbox_irq > 0)
-			free_irq(priv->mbox_irq, dev);
-		fallthrough;
 	case REQ_IRQ_ERR_MAC:
 	case REQ_IRQ_ERR_NO:
 		/* If MAC IRQ request error, no more IRQ to free */
@@ -4025,20 +4020,6 @@ static int stmmac_request_irq_multi_msi(struct net_device *dev)
 				   "%s: alloc sfty ue MSI %d (error: %d)\n",
 				   __func__, msi->sfty_ue_irq, ret);
 			irq_err = REQ_IRQ_ERR_SFTY_UE;
-			goto irq_error;
-		}
-	}
-
-	if (priv->mbox_irq > 0) {
-		int_name = msi->int_name_mbox;
-		sprintf(int_name, "%s:%s", dev->name, "mbox");
-		ret = request_irq(priv->mbox_irq, stmmac_mbox_interrupt, 0,
-				  int_name, dev);
-		if (unlikely(ret < 0)) {
-			netdev_err(priv->dev,
-				   "%s: alloc mbox MSI %d (error: %d)\n",
-				   __func__, priv->mbox_irq, ret);
-			irq_err = REQ_IRQ_ERR_MBOX;
 			goto irq_error;
 		}
 	}
@@ -6565,9 +6546,6 @@ static irqreturn_t stmmac_interrupt(int irq, void *dev_id)
 	/* To handle DMA interrupts */
 	stmmac_dma_interrupt(priv);
 
-	/* Handle mbox interrutps */
-	stmmac_mbox_interrupt(irq, dev_id);
-
 	return IRQ_HANDLED;
 }
 
@@ -6600,20 +6578,6 @@ static irqreturn_t stmmac_safety_interrupt(int irq, void *dev_id)
 
 	/* Check if a fatal error happened */
 	stmmac_safety_feat_interrupt(priv);
-
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t stmmac_mbox_interrupt(int irq, void *dev_id)
-{
-	struct net_device *dev = (struct net_device *)dev_id;
-	struct stmmac_priv *priv = netdev_priv(dev);
-
-	if (!priv->plat->mbox_irq_handler)
-		return IRQ_NONE;
-
-	if (priv->plat->mbox_irq_handler(priv->plat->bsp_priv))
-		return IRQ_NONE;
 
 	return IRQ_HANDLED;
 }
@@ -8174,7 +8138,6 @@ static int __stmmac_dvr_probe(struct device *device,
 	priv->dev->irq = res->irq;
 	priv->wol_irq = res->wol_irq;
 	priv->sfty_irq = res->sfty_irq;
-	priv->mbox_irq = res->mbox_irq;
 
 	/* Default xmit qdisc configuration */
 	for (i = 0; i < ARRAY_SIZE(priv->plat->tx_queues_cfg); i++) {
