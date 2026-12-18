@@ -628,9 +628,18 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 				      struct tc9564_mbox_msg *msg,
 				      enum tc9564_mbox_msg_type src)
 {
-	int ret = tc9564_dwmac_mbox_write(td, msg, src);
-	u32 val;
+	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
+	u32 offset = td->sram_offset, val;
 
+	if (index < 0)
+		return index;
+
+	offset += (index + TC9564_MBOX_PF_READ_ACK_MSG_OFF) * sizeof(*msg);
+	ret = regmap_write(td->sram_regmap, offset, 0);
+	if (ret)
+		return ret;
+
+	ret = tc9564_dwmac_mbox_write(td, msg, src);
 	if (ret)
 		return ret;
 
