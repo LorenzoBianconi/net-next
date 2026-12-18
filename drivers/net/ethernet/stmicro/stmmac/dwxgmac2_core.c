@@ -542,7 +542,7 @@ void __dwxgmac2_set_filter(struct mac_device_info *hw,
 	num_addr = min(num_addr, XGMAC_ADDR_MAX);
 	max_entries = min(hw->unicast_filter_entries, num_addr);
 
-	if (netdev_hw_addr_list_count(uc) + 1 > hw->unicast_filter_entries) {
+	if (netdev_hw_addr_list_count(uc) + 1 > max_entries) {
 		value |= XGMAC_FILTER_PR;
 	} else {
 		struct netdev_hw_addr *ha;
