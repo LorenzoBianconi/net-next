@@ -2,6 +2,7 @@
 //Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
 #include <linux/interrupt.h>
+#include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/unaligned.h>
@@ -43,6 +44,9 @@ struct tc9564_vf {
 	int id;
 	int pf_id;
 	u32 chan;
+
+	/* Serialize the mailbox requests sent by the VF */
+	struct mutex mbox_lock;
 
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
@@ -166,6 +170,8 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 {
 	int ret, index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	u32 val;
+
+	guard(mutex)(&hw->mbox_lock);
 
 	writel(0, hw->sram_io + index * sizeof(*msg));
 	ret = tc9564_dwmac_vf_mbox_write(hw, msg, src);
@@ -834,6 +840,10 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	hw = devm_kzalloc(&pdev->dev, sizeof(*hw), GFP_KERNEL);
 	if (!hw)
 		return -ENOMEM;
+
+	ret = devm_mutex_init(&pdev->dev, &hw->mbox_lock);
+	if (ret)
+		return ret;
 
 	plat = tc9564_dwmac_vf_plat_alloc(pdev, hw);
 	if (!plat)

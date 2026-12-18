@@ -14,6 +14,7 @@
 #include <linux/irqdomain.h>
 #include <linux/irqchip/chained_irq.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/pcs/pcs-xpcs-regmap.h>
 #include <linux/pcs/pcs-xpcs.h>
 #include <linux/phy.h>
@@ -111,6 +112,7 @@ static const char * const tc9564_reset_names[] = {
  * @emac_ctl_offset:	Offset of the eMAC control register within the regmap
  * @res:		Structure passed to stmmac_dvr_probe()
  * @mbox_irq:		PF <-> VF mailbox interrupt
+ * @mbox_lock:		Serialize the mailbox requests sent by the PF
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
  */
@@ -131,6 +133,8 @@ struct tc9564_data {
 	u32 emac_ctl_offset;
 
 	int mbox_irq;
+	/* Serialize the mailbox requests sent by the PF */
+	struct mutex mbox_lock;
 
 	/* This field is data passed to stmmac_dvr_probe() */
 	struct stmmac_resources res;
@@ -644,6 +648,8 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 	if (index < 0)
 		return index;
 
+	guard(mutex)(&td->mbox_lock);
+
 	offset += (index + TC9564_MBOX_PF_READ_ACK_MSG_OFF) * sizeof(*msg);
 	ret = regmap_write(td->sram_regmap, offset, 0);
 	if (ret)
@@ -846,6 +852,10 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 
 	td->dev = dev;
 	np = dev_of_node(dev);
+
+	ret = devm_mutex_init(dev, &td->mbox_lock);
+	if (ret)
+		return ret;
 
 	regmap = syscon_regmap_lookup_by_phandle(np, "toshiba,br-syscon");
 	if (IS_ERR(regmap))
