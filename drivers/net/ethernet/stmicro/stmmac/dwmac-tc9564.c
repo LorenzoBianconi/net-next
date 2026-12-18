@@ -657,35 +657,39 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 	return tc9564_dwmac_mbox_read(td, src);
 }
 
+static void tc9564_dwmac_mbox_process(struct tc9564_data *td,
+				      enum tc9564_mbox_msg_type src)
+{
+	if (tc9564_dwmac_mbox_read(td, src))
+		dev_dbg(td->dev, "failed to process mbox msg from %d\n", src);
+}
+
 static irqreturn_t tc9564_dwmac_mbox_irq_thread(int irq, void *data)
 {
 	struct tc9564_data *td = data;
-	enum tc9564_mbox_msg_type src;
 	u32 val;
 
 	regmap_read(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR, &val);
-	regmap_write(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR,
-		     RSC_ST_IRQ_STATUS_MASK);
-
-	if ((val & RSC_ST_IRQ_MCU_MASK) == RSC_ST_IRQ_MCU_MASK) {
-		src = TC9564_MBOX_MSG_MCU;
-	} else if ((val & RSC_ST_IRQ_VF2_MASK) == RSC_ST_IRQ_VF2_MASK) {
-		src = TC9564_MBOX_MSG_VF2;
-	} else if ((val & RSC_ST_IRQ_VF1_MASK) == RSC_ST_IRQ_VF1_MASK) {
-		src = TC9564_MBOX_MSG_VF1;
-	} else if ((val & RSC_ST_IRQ_VF0_MASK) == RSC_ST_IRQ_VF0_MASK) {
-		src = TC9564_MBOX_MSG_VF0;
-	} else if ((val & RSC_ST_IRQ_PF_MASK) == RSC_ST_IRQ_PF_MASK) {
-		if (td->id)
-			src = TC9564_MBOX_MSG_PF1;
-		else
-			src = TC9564_MBOX_MSG_PF0;
-	} else {
+	val &= RSC_ST_IRQ_STATUS_MASK;
+	if (!val)
 		return IRQ_NONE;
-	}
 
-	if (tc9564_dwmac_mbox_read(td, src))
-		dev_dbg(td->dev, "failed to process mbox msg from %d\n", src);
+	/* Clear only the pending sources, so a request posted in the
+	 * meantime is not lost.
+	 */
+	regmap_write(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR, val);
+
+	if (val & RSC_ST_IRQ_MCU_MASK)
+		tc9564_dwmac_mbox_process(td, TC9564_MBOX_MSG_MCU);
+	if (val & RSC_ST_IRQ_VF2_MASK)
+		tc9564_dwmac_mbox_process(td, TC9564_MBOX_MSG_VF2);
+	if (val & RSC_ST_IRQ_VF1_MASK)
+		tc9564_dwmac_mbox_process(td, TC9564_MBOX_MSG_VF1);
+	if (val & RSC_ST_IRQ_VF0_MASK)
+		tc9564_dwmac_mbox_process(td, TC9564_MBOX_MSG_VF0);
+	if (val & RSC_ST_IRQ_PF_MASK)
+		tc9564_dwmac_mbox_process(td, td->id ? TC9564_MBOX_MSG_PF1
+						     : TC9564_MBOX_MSG_PF0);
 
 	return IRQ_HANDLED;
 }
