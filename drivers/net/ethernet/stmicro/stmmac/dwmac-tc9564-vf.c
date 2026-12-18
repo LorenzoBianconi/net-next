@@ -152,9 +152,11 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 					 struct tc9564_mbox_msg *msg,
 					 enum tc9564_mbox_msg_type src)
 {
-	int ret = tc9564_dwmac_vf_mbox_write(hw, msg, src);
+	int ret, index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	u32 val;
 
+	writel(0, hw->sram_io + index * sizeof(*msg));
+	ret = tc9564_dwmac_vf_mbox_write(hw, msg, src);
 	if (ret)
 		return ret;
 
