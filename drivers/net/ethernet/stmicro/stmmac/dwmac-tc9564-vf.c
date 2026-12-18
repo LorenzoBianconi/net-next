@@ -4,6 +4,7 @@
 #include <linux/interrupt.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/unaligned.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
@@ -107,11 +108,28 @@ static int tc9564_dwmac_vf_mbox_write(struct tc9564_vf *hw,
 	int index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	void __iomem *addr = hw->sram_io;
 
+	/* The ack field carries the reply to the peer requests, so do not
+	 * overwrite it sending a request.
+	 */
+	addr += (index + TC9564_MBOX_VF_SEND_RQ_MSG_OFF) * sizeof(*msg) +
+		sizeof(msg->ack);
+	memcpy_toio(addr, &msg->data, sizeof(msg->data));
+
+	return 0;
+}
+
+static int tc9564_dwmac_vf_mbox_write_ack(struct tc9564_vf *hw,
+					  struct tc9564_mbox_msg *msg,
+					  enum tc9564_mbox_msg_type src)
+{
+	int index = tc9564_dwmac_vf_mbox_get_index(hw, src);
+	void __iomem *addr = hw->sram_io;
+
+	/* Write the ack with a single access so the peer polling it can not
+	 * see the ack type before the reply payload.
+	 */
 	addr += (index + TC9564_MBOX_VF_SEND_RQ_MSG_OFF) * sizeof(*msg);
-	memcpy_toio(addr + sizeof(msg->ack), &msg->data, sizeof(msg->data));
-	/* The peer polls the ack, so write it after the data */
-	wmb();
-	memcpy_toio(addr, &msg->ack, sizeof(msg->ack));
+	writel(get_unaligned_le32(msg->ack.d), addr);
 
 	return 0;
 }
@@ -126,18 +144,10 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	addr += index * sizeof(msg);
 	memcpy_fromio(&msg, addr, sizeof(msg));
 
+	memset(&msg.ack, 0, sizeof(msg.ack));
 	switch (msg.data.tlv.type) {
 	case TC9564_MBOX_OP_PHY_LINK:
 		break;
-	case TC9564_MBOX_OP_GET_DMA_CHAN:
-		/* PF reply to our request, carried by the ack */
-		if (msg.ack.tlv.type != TC9564_MBOX_REPLY_ACK ||
-		    msg.data.tlv.len != TC9564_MBOX_OP_GET_DMA_CHAN_LEN ||
-		    msg.data.p[0] >= RSC_MNG_MAX_DMA_CHAN)
-			return -EINVAL;
-
-		hw->chan = msg.data.p[0];
-		return 0;
 	case TC9564_MBOX_OP_ACK_MSG:
 		dev_dbg(hw->dev, "received ack\n");
 		return 0;
@@ -146,9 +156,8 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	}
 
 	msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
-	msg.data.tlv.type = TC9564_MBOX_OP_ACK_MSG;
 
-	return tc9564_dwmac_vf_mbox_write(hw, &msg, src);
+	return tc9564_dwmac_vf_mbox_write_ack(hw, &msg, src);
 }
 
 static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
@@ -174,7 +183,11 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 	if (ret)
 		return ret;
 
-	return tc9564_dwmac_vf_mbox_read(hw, src);
+	/* The peer reply is carried by the ack field */
+	memcpy_fromio(&msg->ack, hw->sram_io + index * sizeof(*msg),
+		      sizeof(msg->ack));
+
+	return 0;
 }
 
 static irqreturn_t tc9564_dwmac_vf_mbox_irq_handler(int irq, void *data)
@@ -243,8 +256,16 @@ static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw)
 	if (ret)
 		return ret;
 
-	/* no reply from the PF, channel 0 always belongs to the PF */
-	return hw->chan ? 0 : -EOPNOTSUPP;
+	if (msg.ack.tlv.len != TC9564_MBOX_OP_GET_DMA_CHAN_LEN)
+		return -EOPNOTSUPP;
+
+	/* channel 0 always belongs to the PF */
+	if (!msg.ack.p[0] || msg.ack.p[0] >= RSC_MNG_MAX_DMA_CHAN)
+		return -EINVAL;
+
+	hw->chan = msg.ack.p[0];
+
+	return 0;
 }
 
 static void tc9564_dwmac_vf_init_chan(struct stmmac_priv *priv,
