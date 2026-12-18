@@ -10,6 +10,7 @@
 
 #include <linux/bitops.h>
 #include <linux/debugfs.h> /* REMOVE */
+#include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/irqdomain.h>
 #include <linux/irqchip/chained_irq.h>
@@ -17,8 +18,8 @@
 #include <linux/pcs/pcs-xpcs-regmap.h>
 #include <linux/pcs/pcs-xpcs.h>
 #include <linux/phy.h>
-#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <linux/stmmac.h>
 #include <linux/types.h>
@@ -112,6 +113,7 @@ static const char * const tc9564_reset_names[] = {
  * @config_regmap:	Regmap used to access eMAC configuration registers
  * @emac_ctl_offset:	Offset of the eMAC control register within the regmap
  * @res:		Structure passed to stmmac_dvr_probe()
+ * @mbox_irq:		PF <-> VF mailbox interrupt
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
  */
@@ -131,6 +133,8 @@ struct tc9564_data {
 	u32 sram_offset;
 	struct regmap *config_regmap;
 	u32 emac_ctl_offset;
+
+	int mbox_irq;
 
 	/* This field is data passed to stmmac_dvr_probe() */
 	struct stmmac_resources res;
@@ -445,6 +449,13 @@ static int tc9564_dwmac_suspend(struct device *dev, void *bsp_priv)
 {
 	struct tc9564_data *td = bsp_priv;
 
+	/* Device IRQs are suspended only in the noirq phase: make sure the
+	 * mbox IRQ thread is not running and can not run while the MAC
+	 * clocks are disabled. RTNL is not held here so waiting for the
+	 * thread, which grabs RTNL, is safe.
+	 */
+	if (td->mbox_irq > 0)
+		disable_irq(td->mbox_irq);
 	tc9564_mac_disable(td);
 
 	return 0;
@@ -455,6 +466,8 @@ static int tc9564_dwmac_resume(struct device *dev, void *bsp_priv)
 	struct tc9564_data *td = bsp_priv;
 
 	tc9564_mac_enable(td);
+	if (td->mbox_irq > 0)
+		enable_irq(td->mbox_irq);
 
 	return 0;
 }
@@ -546,20 +559,27 @@ static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
 {
 	struct net_device *ndev = dev_get_drvdata(td->dev);
 	struct stmmac_priv *priv = netdev_priv(ndev);
-	int ret;
 
 	if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2)
 		return -EINVAL;
 
-	ret = pm_runtime_resume_and_get(priv->device);
-	if (ret)
-		return ret;
-
+	/* Runs in the mbox IRQ thread. Configure the VF address even if the
+	 * PF is not running since the eMAC clocks are enabled for the whole
+	 * device lifetime (they are disabled only in the suspend callback,
+	 * where the mbox IRQ is disabled). RTNL is required by
+	 * phylink_rx_clk_stop_block() and serializes against the MAC reset
+	 * run in ndo_open() (and MTU change/XDP setup). The mbox IRQ is never
+	 * freed or disabled with RTNL held, so taking it here can not
+	 * deadlock.
+	 */
+	rtnl_lock();
 	phylink_rx_clk_stop_block(priv->phylink);
+	/* Serialize against ndo_set_rx_mode() */
+	netif_addr_lock_bh(ndev);
 	stmmac_set_umac_addr(priv, priv->hw, addr, src);
+	netif_addr_unlock_bh(ndev);
 	phylink_rx_clk_stop_unblock(priv->phylink);
-
-	pm_runtime_put(priv->device);
+	rtnl_unlock();
 
 	return 0;
 }
@@ -633,14 +653,11 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 	return tc9564_dwmac_mbox_read(td, src);
 }
 
-static int tc9564_dwmac_mbox_irq_hander(void *bsp_priv)
+static irqreturn_t tc9564_dwmac_mbox_irq_thread(int irq, void *data)
 {
-	struct tc9564_data *td = bsp_priv;
+	struct tc9564_data *td = data;
 	enum tc9564_mbox_msg_type src;
 	u32 val;
-
-	if (!td->sram_regmap)
-		return -EINVAL;
 
 	regmap_read(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR, &val);
 	regmap_write(td->br_regmap, REG_RSC_MNG_INT_ST_ADDR,
@@ -660,10 +677,13 @@ static int tc9564_dwmac_mbox_irq_hander(void *bsp_priv)
 		else
 			src = TC9564_MBOX_MSG_PF0;
 	} else {
-		return -EINVAL;
+		return IRQ_NONE;
 	}
 
-	return tc9564_dwmac_mbox_read(td, src);
+	if (tc9564_dwmac_mbox_read(td, src))
+		dev_dbg(td->dev, "failed to process mbox msg from %d\n", src);
+
+	return IRQ_HANDLED;
 }
 
 static int tc9564_dwmac_vf_phy_link(struct tc9564_data *td,
@@ -942,7 +962,6 @@ static int tc9564_probe_config_dt(struct tc9564_data *td)
 	plat->mac_setup = tc9564_mac_setup;
 	plat->pcs_init = tc9564_pcs_init;
 	plat->select_pcs = tc9564_select_pcs;
-	plat->mbox_irq_handler = tc9564_dwmac_mbox_irq_hander;
 
 	plat->bsp_priv = td;
 
@@ -1051,6 +1070,14 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "failed to initialize stmmac resources\n");
 
+	/* The mbox IRQ is owned by the glue driver and requested for the
+	 * whole device lifetime since the IRQ thread needs to grab RTNL and
+	 * the stmmac core frees its IRQs with RTNL held (ndo_stop, MTU
+	 * change, XDP). Do not let the stmmac core request it in ndo_open().
+	 */
+	td->mbox_irq = td->res.mbox_irq;
+	td->res.mbox_irq = 0;
+
 	tc9564_mac_enable(td);
 
 	max_chan = max(td->plat->tx_queues_to_use, td->plat->rx_queues_to_use);
@@ -1067,11 +1094,23 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		goto err_disable_mac;
 	}
 
+	if (td->mbox_irq > 0) {
+		ret = request_threaded_irq(td->mbox_irq, NULL,
+					   tc9564_dwmac_mbox_irq_thread,
+					   IRQF_ONESHOT, dev_name(dev), td);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to request mbox irq\n");
+			goto err_dvr_remove;
+		}
+	}
+
 	/* HACK - REMOVE */
 	tc9564_dwmac_alloc_debugfs(td);
 
 	return 0;
 
+err_dvr_remove:
+	stmmac_dvr_remove(dev);
 err_disable_mac:
 	tc9564_mac_disable(td);
 
@@ -1085,6 +1124,11 @@ static void tc9564_dwmac_remove(struct platform_device *pdev)
 	struct stmmac_priv *priv = netdev_priv(ndev);
 	struct tc9564_data *td = priv->plat->bsp_priv;
 
+	/* Free the mbox IRQ before tearing down the netdev/phylink. RTNL
+	 * is not held here so the IRQ thread can complete.
+	 */
+	if (td->mbox_irq > 0)
+		free_irq(td->mbox_irq, td);
 	stmmac_dvr_remove(dev);
 	tc9564_mac_disable(td);
 }
