@@ -108,7 +108,10 @@ static int tc9564_dwmac_vf_mbox_write(struct tc9564_vf *hw,
 	void __iomem *addr = hw->sram_io;
 
 	addr += (index + TC9564_MBOX_VF_SEND_RQ_MSG_OFF) * sizeof(*msg);
-	memcpy_toio(addr, msg, sizeof(*msg));
+	memcpy_toio(addr + sizeof(msg->ack), &msg->data, sizeof(msg->data));
+	/* The peer polls the ack, so write it after the data */
+	wmb();
+	memcpy_toio(addr, &msg->ack, sizeof(msg->ack));
 
 	return 0;
 }
