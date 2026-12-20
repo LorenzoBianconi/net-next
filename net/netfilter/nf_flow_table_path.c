@@ -145,7 +145,18 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
 
 			/* DEV_PATH_VLAN, DEV_PATH_PPPOE and DEV_PATH_TUN */
 			if (path->type == DEV_PATH_TUN) {
+				u8 family = ft->data.type->family;
+
 				if (info->num_tuns)
+					goto err_out;
+
+				/* ip and ip6 flowtables register a single-family
+				 * hook that never sees RX packets of a tunnel whose
+				 * outer header belongs to the other family. Offload
+				 * cross-family tunnels only in inet flowtables.
+				 */
+				if (family != NFPROTO_INET &&
+				    family != path->tun.encap_proto)
 					goto err_out;
 
 				info->tun.src_v6 = path->tun.src_v6;
