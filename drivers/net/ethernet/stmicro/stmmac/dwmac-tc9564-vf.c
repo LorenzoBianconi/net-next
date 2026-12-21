@@ -57,6 +57,13 @@ struct tc9564_vf {
 	struct work_struct pf_work;
 	unsigned long pf_events;
 
+	/* Protect the fields below and the VF datapath start/stop. The PF
+	 * sends TC9564_MBOX_OP_PF_DOWN holding RTNL (e.g. from ndo_open) and
+	 * waits for the ack, so the PF_DOWN processing must not take RTNL.
+	 * Lock order: RTNL, then state_lock. pf_ready is also read locklessly
+	 * by the mbox send path.
+	 */
+	struct mutex state_lock;
 	bool pf_ready;	/* the VF can access the shared eMAC */
 	bool suspended;	/* the VF device is suspended */
 	bool hw_up;	/* the VF DMA channel is running */
@@ -706,7 +713,7 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	return 0;
 }
 
-/* Allocate the rings and start the VF DMA channel. Run with RTNL held. */
+/* Allocate the rings and start the VF DMA channel */
 static int tc9564_dwmac_vf_up(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
@@ -714,7 +721,7 @@ static int tc9564_dwmac_vf_up(struct net_device *dev)
 	struct stmmac_dma_conf *dma_conf;
 	int i, ret;
 
-	ASSERT_RTNL();
+	lockdep_assert_held(&hw->state_lock);
 
 	dma_conf = stmmac_setup_dma_desc(priv, dev->mtu);
 	if (IS_ERR(dma_conf))
@@ -761,7 +768,8 @@ error_free_dma_desc:
 }
 
 /* Stop the VF DMA channel and free the rings. Only the VF resources are
- * touched, the shared MAC is owned by the PF. Run with RTNL held.
+ * touched, the shared MAC is owned by the PF. RTNL is not required, so it
+ * can run on TC9564_MBOX_OP_PF_DOWN.
  */
 static void tc9564_dwmac_vf_down(struct net_device *dev)
 {
@@ -769,7 +777,7 @@ static void tc9564_dwmac_vf_down(struct net_device *dev)
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	int i;
 
-	ASSERT_RTNL();
+	lockdep_assert_held(&hw->state_lock);
 
 	netif_carrier_off(dev);
 	stmmac_disable_all_queues(priv);
@@ -791,12 +799,13 @@ static void tc9564_dwmac_vf_down(struct net_device *dev)
 	hw->hw_up = false;
 }
 
+/* Stop any access to the shared eMAC, without RTNL */
 static void tc9564_dwmac_vf_quiesce(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	ASSERT_RTNL();
+	lockdep_assert_held(&hw->state_lock);
 
 	if (hw->hw_up)
 		tc9564_dwmac_vf_down(dev);
@@ -804,8 +813,8 @@ static void tc9564_dwmac_vf_quiesce(struct net_device *dev)
 	netif_device_detach(dev);
 }
 
-/* Restart the VF if the PF is ready and the VF is not suspended. Run with
- * RTNL held.
+/* Restart the VF if the PF is ready and the VF is not suspended. RTNL is
+ * required to check the netdev state.
  */
 static void tc9564_dwmac_vf_restore(struct net_device *dev)
 {
@@ -814,6 +823,7 @@ static void tc9564_dwmac_vf_restore(struct net_device *dev)
 	int ret;
 
 	ASSERT_RTNL();
+	lockdep_assert_held(&hw->state_lock);
 
 	if (!hw->pf_ready || hw->suspended)
 		return;
@@ -836,6 +846,7 @@ static void tc9564_dwmac_vf_pf_ready(struct net_device *dev)
 	int ret;
 
 	ASSERT_RTNL();
+	lockdep_assert_held(&hw->state_lock);
 
 	/* Register again with the PF, it has dropped the VF state */
 	WRITE_ONCE(hw->pf_ready, true);
@@ -857,33 +868,48 @@ static void tc9564_dwmac_vf_pf_work(struct work_struct *work)
 	struct net_device *dev = dev_get_drvdata(hw->dev);
 	unsigned long events = xchg(&hw->pf_events, 0);
 
-	rtnl_lock();
-
 	if (events & BIT(TC9564_VF_EVENT_PF_DOWN)) {
-		WRITE_ONCE(hw->pf_ready, false);
-		tc9564_dwmac_vf_quiesce(dev);
-		/* The PF waits for the ack before stopping the eMAC clocks.
-		 * Do not access the mbox SRAM once acked.
+		/* The PF may hold RTNL while waiting for the ack */
+		scoped_guard(mutex, &hw->state_lock) {
+			WRITE_ONCE(hw->pf_ready, false);
+			tc9564_dwmac_vf_quiesce(dev);
+		}
+		/* The PF waits for the ack before stopping or resetting the
+		 * eMAC. Do not access the mbox SRAM once acked.
 		 */
 		tc9564_dwmac_vf_mbox_reply(hw, TC9564_MBOX_REPLY_ACK);
 	}
 
-	if (events & BIT(TC9564_VF_EVENT_PF_READY))
-		tc9564_dwmac_vf_pf_ready(dev);
-
-	rtnl_unlock();
+	if (events & BIT(TC9564_VF_EVENT_PF_READY)) {
+		/* PF_READY is posted without waiting for the reply, so RTNL
+		 * can be taken here.
+		 */
+		rtnl_lock();
+		scoped_guard(mutex, &hw->state_lock)
+			tc9564_dwmac_vf_pf_ready(dev);
+		rtnl_unlock();
+	}
 }
 
 static int tc9564_dwmac_vf_open(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(priv->device);
 	if (ret < 0)
 		return ret;
 
-	ret = tc9564_dwmac_vf_up(dev);
+	scoped_guard(mutex, &hw->state_lock) {
+		/* The netdev is detached while the PF is down, but a
+		 * PF_DOWN may have been processed in the meantime.
+		 */
+		if (!hw->pf_ready)
+			ret = -ENETDOWN;
+		else
+			ret = tc9564_dwmac_vf_up(dev);
+	}
 	if (ret)
 		pm_runtime_put(priv->device);
 
@@ -896,8 +922,10 @@ static int tc9564_dwmac_vf_stop(struct net_device *dev)
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
 	/* The VF DMA channel is already stopped if the PF is down */
-	if (hw->hw_up)
-		tc9564_dwmac_vf_down(dev);
+	scoped_guard(mutex, &hw->state_lock) {
+		if (hw->hw_up)
+			tc9564_dwmac_vf_down(dev);
+	}
 	pm_runtime_put(priv->device);
 
 	return 0;
@@ -1090,6 +1118,10 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
+	ret = devm_mutex_init(&pdev->dev, &hw->state_lock);
+	if (ret)
+		return ret;
+
 	INIT_WORK(&hw->pf_work, tc9564_dwmac_vf_pf_work);
 	hw->pf_ready = true;
 
@@ -1208,10 +1240,9 @@ static int tc9564_dwmac_vf_suspend(struct device *dev)
 	/* The PF may suspend before or after the VF: the VF stays down until
 	 * it is resumed and the PF is ready.
 	 */
-	rtnl_lock();
+	guard(mutex)(&hw->state_lock);
 	hw->suspended = true;
 	tc9564_dwmac_vf_quiesce(ndev);
-	rtnl_unlock();
 
 	return 0;
 }
@@ -1223,16 +1254,16 @@ static int tc9564_dwmac_vf_resume(struct device *dev)
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
 	rtnl_lock();
-
-	/* The VF MSI configuration is lost if the device was powered off.
-	 * The VF DMA channel is stopped here, so only the mbox source is
-	 * enabled.
-	 */
-	tc9564_dwmac_vf_msi_init(hw);
-	tc9564_dwmac_vf_mbox_irq_enable(hw, true);
-	hw->suspended = false;
-	tc9564_dwmac_vf_restore(ndev);
-
+	scoped_guard(mutex, &hw->state_lock) {
+		/* The VF MSI configuration is lost if the device was powered
+		 * off. The VF DMA channel is stopped here, so only the mbox
+		 * source is enabled.
+		 */
+		tc9564_dwmac_vf_msi_init(hw);
+		tc9564_dwmac_vf_mbox_irq_enable(hw, true);
+		hw->suspended = false;
+		tc9564_dwmac_vf_restore(ndev);
+	}
 	rtnl_unlock();
 
 	return 0;
