@@ -113,6 +113,7 @@ static const char * const tc9564_reset_names[] = {
  * @res:		Structure passed to stmmac_dvr_probe()
  * @mbox_irq:		PF <-> VF mailbox interrupt
  * @mbox_lock:		Serialize the mailbox requests sent by the PF
+ * @vf_active:		VFs to notify before stopping the eMAC (bit n = VF n)
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
  */
@@ -135,6 +136,7 @@ struct tc9564_data {
 	int mbox_irq;
 	/* Serialize the mailbox requests sent by the PF */
 	struct mutex mbox_lock;
+	unsigned long vf_active;
 
 	/* This field is data passed to stmmac_dvr_probe() */
 	struct stmmac_resources res;
@@ -449,6 +451,21 @@ static void tc9564_fix_mac_speed(void *bsp_priv, phy_interface_t interface,
 	tc9564_pma_init(td);
 }
 
+/* Assign the DMA channels following the PF ones to the VFs */
+static void tc9564_rsc_mng_init(struct tc9564_data *td)
+{
+	u32 val, max_chan;
+	int i;
+
+	max_chan = max(td->plat->tx_queues_to_use, td->plat->rx_queues_to_use);
+	for (i = 0; i < max_chan + TC9564_MAX_ID_VF; i++) {
+		val = i >= max_chan ? i + 1 - max_chan : 0;
+		regmap_update_bits(td->br_regmap, REG_RSC_MNG_CTRL_ADDR,
+				   RSC_MNG_DMA_CHAN_MASK(i),
+				   field_prep(RSC_MNG_DMA_CHAN_MASK(i), val));
+	}
+}
+
 static int tc9564_dwmac_suspend(struct device *dev, void *bsp_priv)
 {
 	struct tc9564_data *td = bsp_priv;
@@ -465,6 +482,8 @@ static int tc9564_dwmac_resume(struct device *dev, void *bsp_priv)
 	struct tc9564_data *td = bsp_priv;
 
 	tc9564_mac_enable(td);
+	/* The channel assignment may be lost if the device was powered off */
+	tc9564_rsc_mng_init(td);
 	if (td->mbox_irq > 0)
 		enable_irq(td->mbox_irq);
 
@@ -613,6 +632,11 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 				   td->plat->rx_queues_to_use);
 		msg.ack.p[0] += src - TC9564_MBOX_MSG_VF0;
 		msg.ack.tlv.len = TC9564_MBOX_OP_GET_DMA_CHAN_LEN;
+		/* The VF driver is up, notify it before stopping the eMAC */
+		set_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active);
+		break;
+	case TC9564_MBOX_OP_VF_RELEASE:
+		clear_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active);
 		break;
 	case TC9564_MBOX_OP_ACK_MSG:
 		dev_dbg(td->dev, "received ack\n");
@@ -628,21 +652,21 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 	msg.ack.tlv.type = err ? TC9564_MBOX_REPLY_NACK : TC9564_MBOX_REPLY_ACK;
 	ret = tc9564_dwmac_mbox_write_ack(td, &msg, src);
 
-	return err ?: ret;
+	return err ? err : ret;
 }
 
 static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 				      struct tc9564_mbox_msg *msg,
 				      enum tc9564_mbox_msg_type src)
 {
-	int val, ret, index = tc9564_dwmac_mbox_get_index(td, src);
 	u32 ack[TC9564_MBOX_MSG_LEN(TC9564_MBOX_ACK_SIZE)] = {};
+	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
 	u32 offset = td->sram_offset;
+
+	lockdep_assert_held(&td->mbox_lock);
 
 	if (index < 0)
 		return index;
-
-	guard(mutex)(&td->mbox_lock);
 
 	/* Clear the stale ack so the reply to a previous request is not
 	 * consumed. The clear is ordered before the peer interrupt by the
@@ -661,9 +685,25 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 	if (ret)
 		return ret;
 
+	return offset;
+}
+
+static int tc9564_dwmac_mbox_send_wait_msg(struct tc9564_data *td,
+					   struct tc9564_mbox_msg *msg,
+					   enum tc9564_mbox_msg_type src,
+					   u64 timeout_us)
+{
+	int val, ret, offset;
+
+	guard(mutex)(&td->mbox_lock);
+
+	offset = tc9564_dwmac_mbox_send_msg(td, msg, src);
+	if (offset < 0)
+		return offset;
+
 	/* The peer reply is carried by the ack field */
 	ret = read_poll_timeout(tc9564_dwmac_mbox_get_reply, val, val,
-				USEC_PER_MSEC, 100 * USEC_PER_MSEC,
+				USEC_PER_MSEC, timeout_us,
 				false, td, msg, offset);
 	if (ret) /* no reply from the peer */
 		return ret;
@@ -672,6 +712,61 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 		return val;
 
 	return val == TC9564_MBOX_REPLY_ACK ? 0 : -EIO;
+}
+
+static void tc9564_dwmac_notify_vfs_down(struct tc9564_data *td)
+{
+	int i, ret;
+
+	if (td->mbox_irq <= 0)
+		return;
+
+	for (i = 0; i <= TC9564_MBOX_MSG_VF2 - TC9564_MBOX_MSG_VF0; i++) {
+		struct tc9564_mbox_msg msg = {
+			.data = {
+				.tlv = {
+					.type = TC9564_MBOX_OP_PF_DOWN,
+				},
+			},
+		};
+
+		/* The VF registers again through TC9564_MBOX_OP_GET_DMA_CHAN
+		 * once it receives TC9564_MBOX_OP_PF_READY.
+		 */
+		if (!test_and_clear_bit(i, &td->vf_active))
+			continue;
+
+		ret = tc9564_dwmac_mbox_send_wait_msg(td, &msg,
+						      TC9564_MBOX_MSG_VF0 + i,
+						      TC9564_MBOX_PF_DOWN_TIMEOUT_US);
+		if (ret)
+			dev_warn(td->dev, "VF%d did not ack PF down: %d\n",
+				 i, ret);
+	}
+}
+
+static void tc9564_dwmac_notify_vfs_ready(struct tc9564_data *td)
+{
+	int i, ret;
+
+	if (td->mbox_irq <= 0)
+		return;
+
+	for (i = TC9564_MBOX_MSG_VF0; i <= TC9564_MBOX_MSG_VF2; i++) {
+		struct tc9564_mbox_msg msg = {
+			.data = {
+				.tlv = {
+					.type = TC9564_MBOX_OP_PF_READY,
+				},
+			},
+		};
+
+		scoped_guard(mutex, &td->mbox_lock)
+			ret = tc9564_dwmac_mbox_send_msg(td, &msg, i);
+		if (ret < 0)
+			dev_dbg(td->dev, "failed to notify VF%d: %d\n",
+				i - TC9564_MBOX_MSG_VF0, ret);
+	}
 }
 
 static void tc9564_dwmac_mbox_process(struct tc9564_data *td,
@@ -723,7 +818,8 @@ static int tc9564_dwmac_vf_phy_link(struct tc9564_data *td,
 		},
 	};
 
-	return tc9564_dwmac_mbox_send_msg(td, &msg, src);
+	return tc9564_dwmac_mbox_send_wait_msg(td, &msg, src,
+					       100 * USEC_PER_MSEC);
 }
 
 static int tc9564_probe_config_dt(struct tc9564_data *td)
@@ -843,7 +939,7 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 	struct device_node *np;
 	struct regmap *regmap;
 	u32 val, max_chan;
-	int i, ret;
+	int ret;
 
 	td = devm_kzalloc(dev, sizeof(*td), GFP_KERNEL);
 	if (!td)
@@ -921,13 +1017,7 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 				     "too many DMA channels: %u\n", max_chan);
 
 	tc9564_mac_enable(td);
-
-	for (i = 0; i < max_chan + TC9564_MAX_ID_VF; i++) {
-		val = i >= max_chan ? i + 1 - max_chan : 0;
-		regmap_update_bits(td->br_regmap, REG_RSC_MNG_CTRL_ADDR,
-				   RSC_MNG_DMA_CHAN_MASK(i),
-				   field_prep(RSC_MNG_DMA_CHAN_MASK(i), val));
-	}
+	tc9564_rsc_mng_init(td);
 
 	ret = stmmac_dvr_probe(dev, td->plat, &td->res);
 	if (ret) {
@@ -944,6 +1034,9 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 			goto err_dvr_remove;
 		}
 	}
+
+	/* Restart the VFs left waiting by a previous PF driver removal */
+	tc9564_dwmac_notify_vfs_ready(td);
 
 	return 0;
 
@@ -962,11 +1055,43 @@ static void tc9564_dwmac_remove(struct platform_device *pdev)
 	struct stmmac_priv *priv = netdev_priv(ndev);
 	struct tc9564_data *td = priv->plat->bsp_priv;
 
+	/* Stop the VFs before stopping the shared eMAC clocks */
+	tc9564_dwmac_notify_vfs_down(td);
 	if (td->mbox_irq > 0)
 		free_irq(td->mbox_irq, td);
 	stmmac_dvr_remove(dev);
 	tc9564_mac_disable(td);
 }
+
+static int tc9564_dwmac_pm_suspend(struct device *dev)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct stmmac_priv *priv = netdev_priv(ndev);
+
+	/* Stop the VFs before stopping the shared eMAC */
+	tc9564_dwmac_notify_vfs_down(priv->plat->bsp_priv);
+
+	return stmmac_suspend(dev);
+}
+
+static int tc9564_dwmac_pm_resume(struct device *dev)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct stmmac_priv *priv = netdev_priv(ndev);
+	int ret;
+
+	ret = stmmac_resume(dev);
+	if (ret)
+		return ret;
+
+	/* stmmac_resume() has reinitialized the shared eMAC */
+	tc9564_dwmac_notify_vfs_ready(priv->plat->bsp_priv);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tc9564_dwmac_pm_ops, tc9564_dwmac_pm_suspend,
+				tc9564_dwmac_pm_resume);
 
 static const struct of_device_id tc9564_dwmac_ids[] = {
 	{ .compatible = "toshiba,tc9564-xgmac", },
@@ -980,7 +1105,7 @@ static struct platform_driver tc9564_dwmac_driver = {
 	.driver = {
 		.name		= DRIVER_NAME,
 		.of_match_table	= tc9564_dwmac_ids,
-		.pm		= &stmmac_simple_pm_ops,
+		.pm		= pm_sleep_ptr(&tc9564_dwmac_pm_ops),
 		.owner		= THIS_MODULE,
 	},
 };

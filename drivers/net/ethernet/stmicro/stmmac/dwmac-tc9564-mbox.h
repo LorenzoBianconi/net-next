@@ -85,6 +85,15 @@ enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_FLR			= 0x33,
 	TC9564_MBOX_OP_DMA_ERR			= 0x34,
 	TC9564_MBOX_OP_GET_DMA_CHAN		= 0x35,
+	/* PF -> VF: the PF is going to stop the shared eMAC (PF suspend or
+	 * PF driver removal). The VF stops its DMA channel and any eMAC/SRAM
+	 * access, then acks. It waits for TC9564_MBOX_OP_PF_READY to restart.
+	 */
+	TC9564_MBOX_OP_PF_DOWN			= 0x36,
+	/* PF -> VF: the shared eMAC has been (re)initialized by the PF */
+	TC9564_MBOX_OP_PF_READY			= 0x37,
+	/* VF -> PF: the VF driver is going away, do not notify it anymore */
+	TC9564_MBOX_OP_VF_RELEASE		= 0x38,
 	TC9564_MBOX_OP_ACK_MSG			= 0xff,
 };
 
@@ -117,6 +126,9 @@ enum tc9564_mbox_opcode {
 					 RSC_ST_IRQ_PF_MASK)
 
 #define TC9564_MBOX_SRAM_ADDR		0x47060
+
+/* Time given to a VF to quiesce before the PF stops the shared eMAC */
+#define TC9564_MBOX_PF_DOWN_TIMEOUT_US	(1 * USEC_PER_SEC)
 
 enum {
 	TC9564_MBOX_REPLY_ACK = 1,
