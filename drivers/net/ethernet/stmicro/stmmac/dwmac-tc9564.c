@@ -631,6 +631,7 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 				      enum tc9564_mbox_msg_type src)
 {
 	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
+	u32 ack[TC9564_MBOX_MSG_LEN(TC9564_MBOX_ACK_SIZE)] = {};
 	u32 offset = td->sram_offset, val;
 
 	if (index < 0)
@@ -638,8 +639,12 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 
 	guard(mutex)(&td->mbox_lock);
 
+	/* Clear the stale ack so the reply to a previous request is not
+	 * consumed. The clear is ordered before the peer interrupt by the
+	 * regmap write in tc9564_dwmac_mbox_trigger_irq().
+	 */
 	offset += (index + TC9564_MBOX_PF_READ_ACK_MSG_OFF) * sizeof(*msg);
-	ret = regmap_write(td->sram_regmap, offset, 0);
+	ret = regmap_bulk_write(td->sram_regmap, offset, ack, ARRAY_SIZE(ack));
 	if (ret)
 		return ret;
 

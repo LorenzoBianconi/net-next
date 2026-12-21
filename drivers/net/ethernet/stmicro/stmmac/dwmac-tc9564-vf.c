@@ -5,7 +5,6 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
-#include <linux/unaligned.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
@@ -129,11 +128,15 @@ static int tc9564_dwmac_vf_mbox_write_ack(struct tc9564_vf *hw,
 	int index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	void __iomem *addr = hw->sram_io;
 
-	/* Write the ack with a single access so the peer polling it can not
-	 * see the ack type before the reply payload.
+	/* The peer polls the ack type, so write it after the reply payload.
+	 * memcpy_toio() does not guarantee the ordering of the accesses.
 	 */
 	addr += (index + TC9564_MBOX_VF_SEND_RQ_MSG_OFF) * sizeof(*msg);
-	writel(get_unaligned_le32(msg->ack.d), addr);
+	memcpy_toio(addr + sizeof(msg->ack.tlv.type),
+		    &msg->ack.d[sizeof(msg->ack.tlv.type)],
+		    sizeof(msg->ack) - sizeof(msg->ack.tlv.type));
+	wmb();
+	memcpy_toio(addr, &msg->ack.tlv.type, sizeof(msg->ack.tlv.type));
 
 	return 0;
 }
@@ -173,7 +176,11 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 
 	guard(mutex)(&hw->mbox_lock);
 
-	writel(0, hw->sram_io + index * sizeof(*msg));
+	/* Clear the stale ack so the reply to a previous request is not
+	 * consumed. The clear is ordered before the peer interrupt by the
+	 * writel() in tc9564_dwmac_vf_trigger_irq().
+	 */
+	memset_io(hw->sram_io + index * sizeof(*msg), 0, sizeof(msg->ack));
 	ret = tc9564_dwmac_vf_mbox_write(hw, msg, src);
 	if (ret)
 		return ret;
