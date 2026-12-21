@@ -520,21 +520,21 @@ static int tc9564_dwmac_mbox_trigger_irq(struct tc9564_data *td,
 
 #define TC9564_MBOX_MSG_LEN(_n)		((_n) / sizeof(u32))
 
-static int tc9564_dwmac_mbox_get_reply_status(struct tc9564_data *td,
-					      enum tc9564_mbox_msg_type src)
+static int tc9564_dwmac_mbox_get_reply(struct tc9564_data *td,
+				       struct tc9564_mbox_msg *msg, u32 offset)
 {
-	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
-	u8 reply[TC9564_MBOX_ACK_SIZE] = {};
-	u32 offset = td->sram_offset;
+	int ret;
 
-	offset += (index + TC9564_MBOX_PF_READ_ACK_MSG_OFF) *
-		  sizeof(struct tc9564_mbox_msg);
-	ret = regmap_bulk_read(td->sram_regmap, offset, (u32 *)reply,
-			       TC9564_MBOX_MSG_LEN(sizeof(reply)));
+	/* The peer writes the ack type after the reply payload. The ack
+	 * type is in the first word, and the regmap reads the words in
+	 * order, so the payload is read after the ack type.
+	 */
+	ret = regmap_bulk_read(td->sram_regmap, offset, msg->ack.d,
+			       TC9564_MBOX_MSG_LEN(sizeof(msg->ack)));
 	if (ret)
 		return ret;
 
-	return reply[0];
+	return msg->ack.tlv.type;
 }
 
 static int tc9564_dwmac_mbox_write(struct tc9564_data *td,
@@ -573,7 +573,7 @@ static int tc9564_dwmac_mbox_write_ack(struct tc9564_data *td,
 static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 				  enum tc9564_mbox_msg_type src)
 {
-	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
+	int err = 0, ret, index = tc9564_dwmac_mbox_get_index(td, src);
 	struct tc9564_mbox_msg msg = {};
 	u32 offset = td->sram_offset;
 
@@ -595,11 +595,11 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		struct stmmac_priv *priv = netdev_priv(ndev);
 		u8 addr[ETH_ALEN];
 
-		if (msg.data.tlv.len != TC9564_MBOX_OP_ADD_MAC_ADDR_LEN)
-			return -EINVAL;
-
-		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2)
-			return -EINVAL;
+		if (msg.data.tlv.len != TC9564_MBOX_OP_ADD_MAC_ADDR_LEN ||
+		    src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2) {
+			err = -EINVAL;
+			break;
+		}
 
 		ether_addr_copy(addr, msg.data.p);
 		stmmac_set_umac_addr(priv, priv->hw, addr, src);
@@ -618,21 +618,26 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		dev_dbg(td->dev, "received ack\n");
 		return 0;
 	default:
-		return -EOPNOTSUPP;
+		err = -EOPNOTSUPP;
+		break;
 	}
 
-	msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
+	/* Reply even to the rejected requests, so the peer does not wait
+	 * for the mbox timeout.
+	 */
+	msg.ack.tlv.type = err ? TC9564_MBOX_REPLY_NACK : TC9564_MBOX_REPLY_ACK;
+	ret = tc9564_dwmac_mbox_write_ack(td, &msg, src);
 
-	return tc9564_dwmac_mbox_write_ack(td, &msg, src);
+	return err ?: ret;
 }
 
 static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 				      struct tc9564_mbox_msg *msg,
 				      enum tc9564_mbox_msg_type src)
 {
-	int ret, index = tc9564_dwmac_mbox_get_index(td, src);
+	int val, ret, index = tc9564_dwmac_mbox_get_index(td, src);
 	u32 ack[TC9564_MBOX_MSG_LEN(TC9564_MBOX_ACK_SIZE)] = {};
-	u32 offset = td->sram_offset, val;
+	u32 offset = td->sram_offset;
 
 	if (index < 0)
 		return index;
@@ -656,16 +661,17 @@ static int tc9564_dwmac_mbox_send_msg(struct tc9564_data *td,
 	if (ret)
 		return ret;
 
-	ret = read_poll_timeout(tc9564_dwmac_mbox_get_reply_status,
-				val, val == TC9564_MBOX_REPLY_ACK,
+	/* The peer reply is carried by the ack field */
+	ret = read_poll_timeout(tc9564_dwmac_mbox_get_reply, val, val,
 				USEC_PER_MSEC, 100 * USEC_PER_MSEC,
-				false, td, src);
-	if (ret)
+				false, td, msg, offset);
+	if (ret) /* no reply from the peer */
 		return ret;
 
-	/* The peer reply is carried by the ack field */
-	return regmap_bulk_read(td->sram_regmap, offset, msg->ack.d,
-				TC9564_MBOX_MSG_LEN(sizeof(msg->ack)));
+	if (val < 0)
+		return val;
+
+	return val == TC9564_MBOX_REPLY_ACK ? 0 : -EIO;
 }
 
 static void tc9564_dwmac_mbox_process(struct tc9564_data *td,

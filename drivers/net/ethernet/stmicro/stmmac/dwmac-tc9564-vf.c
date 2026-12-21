@@ -91,17 +91,25 @@ static int tc9564_dwmac_vf_trigger_irq(struct tc9564_vf *hw,
 	return 0;
 }
 
-static int tc9564_dwmac_vf_mobx_get_reply_status(struct tc9564_vf *hw,
-						 enum tc9564_mbox_msg_type src)
+static u8 tc9564_dwmac_vf_mbox_get_reply(struct tc9564_vf *hw,
+					 struct tc9564_mbox_msg *msg,
+					 int index)
 {
-	int index = tc9564_dwmac_vf_mbox_get_index(hw, src);
-	u8 reply[TC9564_MBOX_ACK_SIZE] = {};
-	void __iomem *addr = hw->sram_io;
+	void __iomem *addr = hw->sram_io + index * sizeof(*msg);
 
-	addr += index * sizeof(struct tc9564_mbox_msg);
-	memcpy_fromio(reply, addr, sizeof(reply));
+	/* The peer writes the ack type after the reply payload, so read
+	 * the payload after the ack type. memcpy_fromio() does not
+	 * guarantee the ordering of the accesses.
+	 */
+	memcpy_fromio(&msg->ack.tlv.type, addr, sizeof(msg->ack.tlv.type));
+	if (msg->ack.tlv.type) {
+		rmb();
+		memcpy_fromio(&msg->ack.d[sizeof(msg->ack.tlv.type)],
+			      addr + sizeof(msg->ack.tlv.type),
+			      sizeof(msg->ack) - sizeof(msg->ack.tlv.type));
+	}
 
-	return reply[0];
+	return msg->ack.tlv.type;
 }
 
 static int tc9564_dwmac_vf_mbox_write(struct tc9564_vf *hw,
@@ -144,7 +152,7 @@ static int tc9564_dwmac_vf_mbox_write_ack(struct tc9564_vf *hw,
 static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 				     enum tc9564_mbox_msg_type src)
 {
-	int index = tc9564_dwmac_vf_mbox_get_index(hw, src);
+	int err = 0, ret, index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	void __iomem *addr = hw->sram_io;
 	struct tc9564_mbox_msg msg = {};
 
@@ -159,12 +167,17 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 		dev_dbg(hw->dev, "received ack\n");
 		return 0;
 	default:
-		return -EOPNOTSUPP;
+		err = -EOPNOTSUPP;
+		break;
 	}
 
-	msg.ack.tlv.type = TC9564_MBOX_REPLY_ACK;
+	/* Reply even to the rejected requests, so the peer does not wait
+	 * for the mbox timeout.
+	 */
+	msg.ack.tlv.type = err ? TC9564_MBOX_REPLY_NACK : TC9564_MBOX_REPLY_ACK;
+	ret = tc9564_dwmac_vf_mbox_write_ack(hw, &msg, src);
 
-	return tc9564_dwmac_vf_mbox_write_ack(hw, &msg, src);
+	return err ?: ret;
 }
 
 static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
@@ -189,18 +202,14 @@ static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 	if (ret)
 		return ret;
 
-	ret = read_poll_timeout(tc9564_dwmac_vf_mobx_get_reply_status,
-				val, val == TC9564_MBOX_REPLY_ACK,
+	/* The peer reply is carried by the ack field */
+	ret = read_poll_timeout(tc9564_dwmac_vf_mbox_get_reply, val, val,
 				USEC_PER_MSEC, 100 * USEC_PER_MSEC,
-				false, hw, src);
-	if (ret)
+				false, hw, msg, index);
+	if (ret) /* no reply from the peer */
 		return ret;
 
-	/* The peer reply is carried by the ack field */
-	memcpy_fromio(&msg->ack, hw->sram_io + index * sizeof(*msg),
-		      sizeof(msg->ack));
-
-	return 0;
+	return val == TC9564_MBOX_REPLY_ACK ? 0 : -EIO;
 }
 
 static irqreturn_t tc9564_dwmac_vf_mbox_irq_handler(int irq, void *data)
@@ -264,10 +273,11 @@ static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw)
 	int ret;
 
 	ret = tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
-	if (ret == -ETIMEDOUT) /* the PF driver is not loaded yet */
-		return -EPROBE_DEFER;
-	if (ret)
+	if (ret) {
+		if (ret == -ETIMEDOUT) /* the PF driver is not loaded yet */
+			return -EPROBE_DEFER;
 		return ret;
+	}
 
 	if (msg.ack.tlv.len != TC9564_MBOX_OP_GET_DMA_CHAN_LEN)
 		return -EOPNOTSUPP;
