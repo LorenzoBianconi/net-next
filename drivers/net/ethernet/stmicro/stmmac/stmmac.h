@@ -465,7 +465,10 @@ struct stmmac_dma_conf * stmmac_setup_dma_desc(struct stmmac_priv *priv,
 void stmmac_reset_queues_param(struct stmmac_priv *priv);
 void stmmac_init_coalesce(struct stmmac_priv *priv);
 int stmmac_request_irq(struct net_device *dev);
+void stmmac_free_irq(struct net_device *dev, enum request_irq_err irq_err,
+		     int irq_idx);
 void stmmac_enable_all_queues(struct stmmac_priv *priv);
+void stmmac_disable_all_queues(struct stmmac_priv *priv);
 void stmmac_enable_all_dma_irq(struct stmmac_priv *priv);
 void free_dma_desc_resources(struct stmmac_priv *priv,
 			     struct stmmac_dma_conf *dma_conf);

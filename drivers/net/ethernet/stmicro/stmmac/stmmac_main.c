@@ -288,7 +288,7 @@ static void __stmmac_disable_all_queues(struct stmmac_priv *priv)
  * stmmac_disable_all_queues - Disable all queues
  * @priv: driver private structure
  */
-static void stmmac_disable_all_queues(struct stmmac_priv *priv)
+void stmmac_disable_all_queues(struct stmmac_priv *priv)
 {
 	u8 rx_queues_cnt = priv->plat->rx_queues_to_use;
 	struct stmmac_rx_queue *rx_q;
@@ -305,6 +305,7 @@ static void stmmac_disable_all_queues(struct stmmac_priv *priv)
 
 	__stmmac_disable_all_queues(priv);
 }
+EXPORT_SYMBOL_GPL(stmmac_disable_all_queues);
 
 /**
  * stmmac_enable_all_queues - Enable all queues
@@ -3868,8 +3869,8 @@ clk_unblock:
 	return ret;
 }
 
-static void stmmac_free_irq(struct net_device *dev,
-			    enum request_irq_err irq_err, int irq_idx)
+void stmmac_free_irq(struct net_device *dev, enum request_irq_err irq_err,
+		     int irq_idx)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 	struct stmmac_msi *msi = priv->msi;
@@ -3922,6 +3923,7 @@ static void stmmac_free_irq(struct net_device *dev,
 		break;
 	}
 }
+EXPORT_SYMBOL_GPL(stmmac_free_irq);
 
 static int stmmac_msi_init(struct stmmac_priv *priv,
 			   struct stmmac_resources *res)
