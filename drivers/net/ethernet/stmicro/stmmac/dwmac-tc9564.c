@@ -116,6 +116,7 @@ static const char * const tc9564_reset_names[] = {
  * @vf_active:		VFs to notify before stopping the eMAC (bit n = VF n)
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
+ * @ndev_ops:		netdev operations wrapping stmmac_netdev_ops
  */
 struct tc9564_data {
 	struct device *dev;
@@ -145,6 +146,8 @@ struct tc9564_data {
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
 	struct stmmac_ops mac;
+
+	struct net_device_ops ndev_ops;
 };
 
 struct tc9564_mac_speed {
@@ -335,12 +338,6 @@ static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
 	p->des3 = cpu_to_le32(upper_32_bits(translated));
 }
 
-/*
- * Use mac_setup to apply the override methods above.
- *
- * The memory for the modified ops structures is pre-allocated as part of
- * struct tc9564_data.
- */
 #define TC9564_BC_ADDR_SLOT		6
 static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev,
 			      struct netdev_hw_addr_list *uc,
@@ -378,39 +375,6 @@ static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev
 	ret = tc9564_ind_acc_write(ioaddr, TC9564_BC_ADDR_SLOT, bmask);
 	if (ret)
 		netdev_warn(dev, "failed to set broadcast XDCS: %d\n", ret);
-}
-
-static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
-{
-	struct stmmac_priv *priv = apriv;
-	struct tc9564_data *td;
-	int ret;
-
-	td = priv->plat->bsp_priv;
-
-	/* dwxgmac301_dma_ops needs extending to provide DMA address translation */
-	td->dma = dwxgmac301_dma_ops;
-	td->dma.init_rx_chan = tc9564_dma_init_rx_chan;
-	td->dma.init_tx_chan = tc9564_dma_init_tx_chan;
-	mac->dma = &td->dma;
-
-	/* dwxgmac210_desc_ops also needs extending for the same reason */
-	td->desc = dwxgmac210_desc_ops;
-	td->desc.set_addr = tc9564_desc_set_addr;
-	td->desc.set_sec_addr = tc9564_desc_set_sec_addr;
-	mac->desc = &td->desc;
-
-	priv->hw = mac;
-
-	ret = dwxgmac2_setup(priv);
-	if (ret)
-		return ret;
-
-	td->mac = dwxgmac210_ops;
-	td->mac.set_filter = tc9564_set_filter;
-	mac->mac = &td->mac;
-
-	return 0;
 }
 
 static int tc9564_pcs_init(struct stmmac_priv *priv)
@@ -769,6 +733,92 @@ static void tc9564_dwmac_notify_vfs_ready(struct tc9564_data *td)
 	}
 }
 
+/* Every path into stmmac_hw_setup() runs the eMAC software reset, that wipes
+ * the VF configuration, through stmmac_reset(): stop the VFs first.
+ */
+static int tc9564_dwmac_fix_soc_reset(struct stmmac_priv *priv)
+{
+	struct tc9564_data *td = priv->plat->bsp_priv;
+
+	tc9564_dwmac_notify_vfs_down(td);
+
+	return td->dma.reset(priv->ioaddr);
+}
+
+/* The VFs can run only while the PF netdev is running, since stmmac
+ * configures the shared eMAC in ndo_open and disables it in ndo_stop.
+ */
+static int tc9564_dwmac_open(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	int ret;
+
+	ret = stmmac_netdev_ops.ndo_open(dev);
+	if (ret)
+		return ret;
+
+	/* The VFs process PF_READY with RTNL held, so after the PF
+	 * __dev_open() has configured the rx mode as well.
+	 */
+	tc9564_dwmac_notify_vfs_ready(priv->plat->bsp_priv);
+
+	return 0;
+}
+
+static int tc9564_dwmac_stop(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+
+	tc9564_dwmac_notify_vfs_down(priv->plat->bsp_priv);
+
+	return stmmac_netdev_ops.ndo_stop(dev);
+}
+
+/*
+ * Use mac_setup to apply the override methods above.
+ *
+ * The memory for the modified ops structures is pre-allocated as part of
+ * struct tc9564_data.
+ */
+static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
+{
+	struct stmmac_priv *priv = apriv;
+	struct tc9564_data *td;
+	int ret;
+
+	td = priv->plat->bsp_priv;
+
+	/* dwxgmac301_dma_ops needs extending to provide DMA address translation */
+	td->dma = dwxgmac301_dma_ops;
+	td->dma.init_rx_chan = tc9564_dma_init_rx_chan;
+	td->dma.init_tx_chan = tc9564_dma_init_tx_chan;
+	mac->dma = &td->dma;
+
+	/* dwxgmac210_desc_ops also needs extending for the same reason */
+	td->desc = dwxgmac210_desc_ops;
+	td->desc.set_addr = tc9564_desc_set_addr;
+	td->desc.set_sec_addr = tc9564_desc_set_sec_addr;
+	mac->desc = &td->desc;
+
+	priv->hw = mac;
+
+	ret = dwxgmac2_setup(priv);
+	if (ret)
+		return ret;
+
+	td->mac = dwxgmac210_ops;
+	td->mac.set_filter = tc9564_set_filter;
+	mac->mac = &td->mac;
+
+	/* Notify the VFs when the PF configures and stops the shared eMAC */
+	td->ndev_ops = stmmac_netdev_ops;
+	td->ndev_ops.ndo_open = tc9564_dwmac_open;
+	td->ndev_ops.ndo_stop = tc9564_dwmac_stop;
+	priv->dev->netdev_ops = &td->ndev_ops;
+
+	return 0;
+}
+
 static void tc9564_dwmac_mbox_process(struct tc9564_data *td,
 				      enum tc9564_mbox_msg_type src)
 {
@@ -891,6 +941,7 @@ static int tc9564_probe_config_dt(struct tc9564_data *td)
 	plat->suspend = tc9564_dwmac_suspend;
 	plat->resume = tc9564_dwmac_resume;
 	plat->mac_setup = tc9564_mac_setup;
+	plat->fix_soc_reset = tc9564_dwmac_fix_soc_reset;
 	plat->pcs_init = tc9564_pcs_init;
 	plat->select_pcs = tc9564_select_pcs;
 
@@ -1035,9 +1086,6 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* Restart the VFs left waiting by a previous PF driver removal */
-	tc9564_dwmac_notify_vfs_ready(td);
-
 	return 0;
 
 err_dvr_remove:
@@ -1084,8 +1132,11 @@ static int tc9564_dwmac_pm_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	/* stmmac_resume() has reinitialized the shared eMAC */
-	tc9564_dwmac_notify_vfs_ready(priv->plat->bsp_priv);
+	/* stmmac_resume() reinitializes the shared eMAC only if the PF netdev
+	 * is running, otherwise the VFs are restarted by tc9564_dwmac_open().
+	 */
+	if (netif_running(ndev))
+		tc9564_dwmac_notify_vfs_ready(priv->plat->bsp_priv);
 
 	return 0;
 }
