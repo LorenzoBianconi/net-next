@@ -5,6 +5,8 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/rtnetlink.h>
+#include <linux/workqueue.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
@@ -33,6 +35,11 @@
 #define TC9564_MAC_BASE(_n)				\
 	((_n) ? 0x48000 : 0x40000)
 
+enum {
+	TC9564_VF_EVENT_PF_DOWN,
+	TC9564_VF_EVENT_PF_READY,
+};
+
 struct tc9564_vf {
 	struct device *dev;
 
@@ -46,6 +53,13 @@ struct tc9564_vf {
 
 	/* Serialize the mailbox requests sent by the VF */
 	struct mutex mbox_lock;
+
+	struct work_struct pf_work;
+	unsigned long pf_events;
+
+	bool pf_ready;	/* the VF can access the shared eMAC */
+	bool suspended;	/* the VF device is suspended */
+	bool hw_up;	/* the VF DMA channel is running */
 
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
@@ -163,6 +177,18 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	switch (msg.data.tlv.type) {
 	case TC9564_MBOX_OP_PHY_LINK:
 		break;
+	case TC9564_MBOX_OP_PF_DOWN:
+		/* Set PF_DOWN and drop a PF_READY not processed yet, that is
+		 * stale now, in a single atomic update.
+		 */
+		xchg(&hw->pf_events, BIT(TC9564_VF_EVENT_PF_DOWN));
+		schedule_work(&hw->pf_work);
+		/* pf_work acks once the VF is quiesced */
+		return 0;
+	case TC9564_MBOX_OP_PF_READY:
+		set_bit(TC9564_VF_EVENT_PF_READY, &hw->pf_events);
+		schedule_work(&hw->pf_work);
+		break;
 	case TC9564_MBOX_OP_ACK_MSG:
 		dev_dbg(hw->dev, "received ack\n");
 		return 0;
@@ -180,12 +206,29 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	return err ?: ret;
 }
 
+static void tc9564_dwmac_vf_mbox_reply(struct tc9564_vf *hw, u8 type)
+{
+	struct tc9564_mbox_msg msg = {
+		.ack = {
+			.tlv = {
+				.type = type,
+			},
+		},
+	};
+
+	tc9564_dwmac_vf_mbox_write_ack(hw, &msg, hw->pf_id + 1);
+}
+
 static int tc9564_dwmac_vf_mbox_send_msg(struct tc9564_vf *hw,
 					 struct tc9564_mbox_msg *msg,
 					 enum tc9564_mbox_msg_type src)
 {
 	int ret, index = tc9564_dwmac_vf_mbox_get_index(hw, src);
 	u32 val;
+
+	/* The mbox SRAM is not clocked while the PF is down */
+	if (!READ_ONCE(hw->pf_ready))
+		return -ENETDOWN;
 
 	guard(mutex)(&hw->mbox_lock);
 
@@ -261,7 +304,7 @@ static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
 	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
 }
 
-static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw)
+static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw, u32 *chan)
 {
 	struct tc9564_mbox_msg msg = {
 		.data = {
@@ -286,9 +329,22 @@ static int tc9564_dwmac_vf_get_chan(struct tc9564_vf *hw)
 	if (!msg.ack.p[0] || msg.ack.p[0] >= RSC_MNG_MAX_DMA_CHAN)
 		return -EINVAL;
 
-	hw->chan = msg.ack.p[0];
+	*chan = msg.ack.p[0];
 
 	return 0;
+}
+
+static int tc9564_dwmac_vf_release_msg(struct tc9564_vf *hw)
+{
+	struct tc9564_mbox_msg msg = {
+		.data = {
+			.tlv = {
+				.type = TC9564_MBOX_OP_VF_RELEASE,
+			},
+		},
+	};
+
+	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
 }
 
 static void tc9564_dwmac_vf_init_chan(struct stmmac_priv *priv,
@@ -377,8 +433,7 @@ static void tc9564_dwmac_vf_enable_dma_irq(struct stmmac_priv *priv,
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	u32 val;
 
-	val = readl(hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id)) |
-	      TC9564_MSI_INT_MBOX_MASK;
+	val = readl(hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
 	if (tx)
 		val |= TC9564_MSI_INT_TX(hw->chan);
 	if (rx)
@@ -398,7 +453,6 @@ static void tc9564_dwmac_vf_disable_dma_irq(struct stmmac_priv *priv,
 		val &= ~TC9564_MSI_INT_TX(hw->chan);
 	if (rx)
 		val &= ~TC9564_MSI_INT_RX(hw->chan);
-	val &= ~TC9564_MSI_INT_MBOX_MASK;
 
 	writel(val, hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id));
 }
@@ -652,19 +706,19 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	return 0;
 }
 
-static int tc9564_dwmac_vf_open(struct net_device *dev)
+/* Allocate the rings and start the VF DMA channel. Run with RTNL held. */
+static int tc9564_dwmac_vf_up(struct net_device *dev)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	struct stmmac_dma_conf *dma_conf;
 	int i, ret;
+
+	ASSERT_RTNL();
 
 	dma_conf = stmmac_setup_dma_desc(priv, dev->mtu);
 	if (IS_ERR(dma_conf))
 		return PTR_ERR(dma_conf);
-
-	ret = pm_runtime_resume_and_get(priv->device);
-	if (ret < 0)
-		goto error_free_dma_desc;
 
 	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
 		if (!(priv->dma_conf.tx_queue[i].tbs & STMMAC_TBS_EN))
@@ -673,11 +727,12 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 		dma_conf->tx_queue[i].tbs = priv->dma_conf.tx_queue[i].tbs;
 	}
 	memcpy(&priv->dma_conf, dma_conf, sizeof(*dma_conf));
+	kfree(dma_conf);
 
 	stmmac_reset_queues_param(priv);
 	ret = tc9564_dwmac_vf_hw_setup(priv);
 	if (ret)
-		goto error_runtime_pm;
+		goto error_free_dma_desc;
 
 	stmmac_init_coalesce(priv);
 	ret = stmmac_request_irq(dev);
@@ -688,8 +743,7 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 	netif_carrier_on(priv->dev);
 	netif_tx_start_all_queues(priv->dev);
 	stmmac_enable_all_dma_irq(priv);
-
-	kfree(dma_conf);
+	hw->hw_up = true;
 
 	return 0;
 
@@ -700,13 +754,153 @@ error_stop_dma:
 		stmmac_stop_tx(priv, priv->ioaddr, i);
 		hrtimer_cancel(&priv->dma_conf.tx_queue[i].txtimer);
 	}
-error_runtime_pm:
-	pm_runtime_put(priv->device);
 error_free_dma_desc:
-	free_dma_desc_resources(priv, dma_conf);
-	kfree(dma_conf);
+	free_dma_desc_resources(priv, &priv->dma_conf);
 
 	return ret;
+}
+
+/* Stop the VF DMA channel and free the rings. Only the VF resources are
+ * touched, the shared MAC is owned by the PF. Run with RTNL held.
+ */
+static void tc9564_dwmac_vf_down(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	int i;
+
+	ASSERT_RTNL();
+
+	netif_carrier_off(dev);
+	stmmac_disable_all_queues(priv);
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++)
+		hrtimer_cancel(&priv->dma_conf.tx_queue[i].txtimer);
+	netif_tx_disable(dev);
+
+	for (i = 0; i < max(priv->plat->rx_queues_to_use,
+			    priv->plat->tx_queues_to_use); i++)
+		stmmac_disable_dma_irq(priv, priv->ioaddr, i, true, true);
+	stmmac_free_irq(dev, REQ_IRQ_ERR_ALL, 0);
+
+	for (i = 0; i < priv->plat->rx_queues_to_use; i++)
+		stmmac_stop_rx(priv, priv->ioaddr, i);
+	for (i = 0; i < priv->plat->tx_queues_to_use; i++)
+		stmmac_stop_tx(priv, priv->ioaddr, i);
+
+	free_dma_desc_resources(priv, &priv->dma_conf);
+	hw->hw_up = false;
+}
+
+static void tc9564_dwmac_vf_quiesce(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	ASSERT_RTNL();
+
+	if (hw->hw_up)
+		tc9564_dwmac_vf_down(dev);
+	/* Refuse ndo_open and ethtool requests until the VF is restored */
+	netif_device_detach(dev);
+}
+
+/* Restart the VF if the PF is ready and the VF is not suspended. Run with
+ * RTNL held.
+ */
+static void tc9564_dwmac_vf_restore(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	int ret;
+
+	ASSERT_RTNL();
+
+	if (!hw->pf_ready || hw->suspended)
+		return;
+
+	if (netif_running(dev) && !hw->hw_up) {
+		ret = tc9564_dwmac_vf_up(dev);
+		if (ret) {
+			netdev_err(dev, "failed to restart the VF: %d\n", ret);
+			return;
+		}
+	}
+	netif_device_attach(dev);
+}
+
+static void tc9564_dwmac_vf_pf_ready(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u32 chan;
+	int ret;
+
+	ASSERT_RTNL();
+
+	/* Register again with the PF, it has dropped the VF state */
+	WRITE_ONCE(hw->pf_ready, true);
+	ret = tc9564_dwmac_vf_get_chan(hw, &chan);
+	if (!ret && chan != hw->chan)
+		ret = -EINVAL;
+	if (ret) {
+		netdev_err(dev, "failed to register with the PF: %d\n", ret);
+		WRITE_ONCE(hw->pf_ready, false);
+		return;
+	}
+
+	tc9564_dwmac_vf_restore(dev);
+}
+
+static void tc9564_dwmac_vf_pf_work(struct work_struct *work)
+{
+	struct tc9564_vf *hw = container_of(work, struct tc9564_vf, pf_work);
+	struct net_device *dev = dev_get_drvdata(hw->dev);
+	unsigned long events = = xchg(&hw->pf_events, 0);
+
+	rtnl_lock();
+
+	if (events & BIT(TC9564_VF_EVENT_PF_DOWN)) {
+		WRITE_ONCE(hw->pf_ready, false);
+		tc9564_dwmac_vf_quiesce(dev);
+		/* The PF waits for the ack before stopping the eMAC clocks.
+		 * Do not access the mbox SRAM once acked.
+		 */
+		tc9564_dwmac_vf_mbox_reply(hw, TC9564_MBOX_REPLY_ACK);
+	}
+
+	if (events & BIT(TC9564_VF_EVENT_PF_READY))
+		tc9564_dwmac_vf_pf_ready(dev);
+
+	rtnl_unlock();
+}
+
+static int tc9564_dwmac_vf_open(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(priv->device);
+	if (ret < 0)
+		return ret;
+
+	ret = tc9564_dwmac_vf_up(dev);
+	if (ret)
+		pm_runtime_put(priv->device);
+
+	return ret;
+}
+
+static int tc9564_dwmac_vf_stop(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	/* The VF DMA channel is already stopped if the PF is down */
+	if (hw->hw_up)
+		tc9564_dwmac_vf_down(dev);
+	pm_runtime_put(priv->device);
+
+	return 0;
 }
 
 /*
@@ -759,6 +953,7 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 
 	hw->ndev_ops = stmmac_netdev_ops;
 	hw->ndev_ops.ndo_open = tc9564_dwmac_vf_open;
+	hw->ndev_ops.ndo_stop = tc9564_dwmac_vf_stop;
 	priv->dev->netdev_ops = &hw->ndev_ops;
 
 	priv->hw = mac;
@@ -774,18 +969,11 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 	return 0;
 }
 
-static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
-				    struct plat_stmmacenet_data *plat,
-				    struct stmmac_resources *res)
+/* Route all the VF interrupt sources to MSI vector 0, all disabled */
+static void tc9564_dwmac_vf_msi_init(struct tc9564_vf *hw)
 {
 	void __iomem *msi_addr;
-	int i, ret;
-
-	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
-	if (ret < 0)
-		return ret;
-
-	res->irq = pci_irq_vector(pdev, 0);
+	int i;
 
 	msi_addr = hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id);
 	writel(0, msi_addr);
@@ -793,6 +981,34 @@ static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
 	writel(0x1, msi_addr + TC9564_MSI_MASK_CLR_OFFSET);
 	for (i = 0; i < TC9564_MSI_NUM_VECT; i++)
 		writel(0, msi_addr + TC9564_MSI_VECT_SET(i));
+}
+
+static void tc9564_dwmac_vf_mbox_irq_enable(struct tc9564_vf *hw, bool enable)
+{
+	void __iomem *msi_addr;
+	u32 val;
+
+	msi_addr = hw->sfr_io + TC9564_MSI_OUT_EN_ADDR(hw->pf_id, hw->id);
+	val = readl(msi_addr);
+	if (enable)
+		val |= TC9564_MSI_INT_MBOX_MASK;
+	else
+		val &= ~TC9564_MSI_INT_MBOX_MASK;
+	writel(val, msi_addr);
+}
+
+static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev, struct tc9564_vf *hw,
+				    struct plat_stmmacenet_data *plat,
+				    struct stmmac_resources *res)
+{
+	int ret;
+
+	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
+	if (ret < 0)
+		return ret;
+
+	res->irq = pci_irq_vector(pdev, 0);
+	tc9564_dwmac_vf_msi_init(hw);
 
 	return 0;
 }
@@ -874,6 +1090,9 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
+	INIT_WORK(&hw->pf_work, tc9564_dwmac_vf_pf_work);
+	hw->pf_ready = true;
+
 	plat = tc9564_dwmac_vf_plat_alloc(pdev, hw);
 	if (!plat)
 		return -ENOMEM;
@@ -915,7 +1134,7 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 				     "failed mapping PCI BAR4\n");
 	hw->sfr_io = addr;
 
-	ret = tc9564_dwmac_vf_get_chan(hw);
+	ret = tc9564_dwmac_vf_get_chan(hw, &hw->chan);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "failed to get the VF DMA channel\n");
@@ -948,6 +1167,8 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 		goto error_dvr_remove;
 	}
 
+	tc9564_dwmac_vf_mbox_irq_enable(hw, true);
+
 	return 0;
 
 error_dvr_remove:
@@ -962,17 +1183,70 @@ static void tc9564_dwmac_vf_remove(struct pci_dev *pdev)
 {
 	struct net_device *ndev = dev_get_drvdata(&pdev->dev);
 	struct stmmac_priv *priv = netdev_priv(ndev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	free_irq(pci_irq_vector(pdev, 0), priv->plat->bsp_priv);
+	free_irq(pci_irq_vector(pdev, 0), hw);
+	cancel_work_sync(&hw->pf_work);
+
+	if (READ_ONCE(hw->pf_ready))
+		tc9564_dwmac_vf_release_msg(hw);
+
+	/* unregister_netdev() runs tc9564_dwmac_vf_stop() that does not touch
+	 * the eMAC if the PF is down.
+	 */
 	stmmac_dvr_remove(&pdev->dev);
+	tc9564_dwmac_vf_mbox_irq_enable(hw, false);
 	pci_free_irq_vectors(pdev);
 }
+
+static int tc9564_dwmac_vf_suspend(struct device *dev)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct stmmac_priv *priv = netdev_priv(ndev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	/* The PF may suspend before or after the VF: the VF stays down until
+	 * it is resumed and the PF is ready.
+	 */
+	rtnl_lock();
+	hw->suspended = true;
+	tc9564_dwmac_vf_quiesce(ndev);
+	rtnl_unlock();
+
+	return 0;
+}
+
+static int tc9564_dwmac_vf_resume(struct device *dev)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct stmmac_priv *priv = netdev_priv(ndev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	rtnl_lock();
+
+	/* The VF MSI configuration is lost if the device was powered off.
+	 * The VF DMA channel is stopped here, so only the mbox source is
+	 * enabled.
+	 */
+	tc9564_dwmac_vf_msi_init(hw);
+	tc9564_dwmac_vf_mbox_irq_enable(hw, true);
+	hw->suspended = false;
+	tc9564_dwmac_vf_restore(ndev);
+
+	rtnl_unlock();
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tc9564_dwmac_vf_pm_ops, tc9564_dwmac_vf_suspend,
+				tc9564_dwmac_vf_resume);
 
 static struct pci_driver tc9564_dwmac_vf_driver = {
 	.name 		= "dwmac-tc9564-vf",
 	.id_table	= tc9564_dwmac_vf_ids,
 	.probe		= tc9564_dwmac_vf_probe,
 	.remove		= tc9564_dwmac_vf_remove,
+	.driver.pm	= pm_sleep_ptr(&tc9564_dwmac_vf_pm_ops),
 };
 module_pci_driver(tc9564_dwmac_vf_driver);
 
