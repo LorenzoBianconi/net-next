@@ -1117,6 +1117,12 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 		return ret;
 
 	INIT_WORK(&hw->pf_work, tc9564_dwmac_vf_pf_work);
+	/* The mbox interrupt is enabled before the VF registers with the PF,
+	 * so PF notifications can be received while the probe is still
+	 * accessing the eMAC. Keep pf_work disabled until the end of the
+	 * probe: the events are recorded in pf_events in the meantime.
+	 */
+	disable_work(&hw->pf_work);
 	hw->pf_ready = true;
 
 	plat = tc9564_dwmac_vf_plat_alloc(pdev, hw);
@@ -1160,45 +1166,56 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 				     "failed mapping PCI BAR4\n");
 	hw->sfr_io = addr;
 
-	ret = tc9564_dwmac_vf_get_chan(hw, &hw->chan);
+	pci_set_master(pdev);
+
+	ret = tc9564_dwmac_vf_irq_init(pdev, hw, plat, &res);
 	if (ret)
-		return dev_err_probe(&pdev->dev, ret,
-				     "failed to get the VF DMA channel\n");
+		return ret;
+
+	/* The mbox handler is requested for the whole device lifetime and
+	 * shares the MSI vector with the stmmac core (IRQF_SHARED) which
+	 * requests it in ndo_open(). Enable it before registering with the
+	 * PF, so the VF never misses TC9564_MBOX_OP_PF_DOWN once the PF
+	 * knows about it.
+	 */
+	ret = request_irq(res.irq, tc9564_dwmac_vf_mbox_irq_handler,
+			  IRQF_SHARED, "tc9564-vf-mbox", hw);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "failed to request mbox irq\n");
+		goto error_free_irq_vector;
+	}
+	tc9564_dwmac_vf_mbox_irq_enable(hw, true);
+
+	/* The PF driver must be bound since the mbox SRAM is clocked by the
+	 * PF. Otherwise the request times out and the probe is deferred.
+	 */
+	ret = tc9564_dwmac_vf_get_chan(hw, &hw->chan);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret,
+			      "failed to get the VF DMA channel\n");
+		goto error_free_mbox_irq;
+	}
 
 	dev_info(hw->dev, "DMA channel: %u\n", hw->chan);
 
 	res.addr = hw->sfr_io + TC9564_MAC_BASE(hw->pf_id);
 	eth_random_addr(res.mac);
 
-	pci_set_master(pdev);
-
-	ret = tc9564_dwmac_vf_irq_init(pdev, hw, plat, &res);
-	if (ret)
-		goto error_free_irq_vector;
-
 	tc9564_dwmac_vf_set_features(hw, plat);
 
 	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
 	if (ret)
-		goto error_free_irq_vector;
+		goto error_free_mbox_irq;
 
-	/* The mbox handler is requested for the whole device lifetime and
-	 * shares the MSI vector with the stmmac core (IRQF_SHARED) which
-	 * requests it in ndo_open().
-	 */
-	ret = request_irq(res.irq, tc9564_dwmac_vf_mbox_irq_handler,
-			  IRQF_SHARED, "tc9564-vf-mbox", hw);
-	if (ret) {
-		dev_err_probe(&pdev->dev, ret, "failed to request mbox irq\n");
-		goto error_dvr_remove;
-	}
-
-	tc9564_dwmac_vf_mbox_irq_enable(hw, true);
+	/* Process the PF notifications received during the probe */
+	enable_work(&hw->pf_work);
+	schedule_work(&hw->pf_work);
 
 	return 0;
 
-error_dvr_remove:
-	stmmac_dvr_remove(&pdev->dev);
+error_free_mbox_irq:
+	tc9564_dwmac_vf_mbox_irq_enable(hw, false);
+	free_irq(res.irq, hw);
 error_free_irq_vector:
 	pci_free_irq_vectors(pdev);
 
