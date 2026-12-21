@@ -30,6 +30,15 @@
 
 static void tc9564_function_remove(struct pci_dev *pdev)
 {
+	/* Remove the VFs while the PF eMAC is still available, so they can
+	 * release their DMA channel. Do not pull VFs assigned to a guest.
+	 */
+	if (pci_vfs_assigned(pdev))
+		dev_warn(&pdev->dev,
+			 "VFs assigned to a guest, leaving SR-IOV enabled\n");
+	else
+		pci_disable_sriov(pdev);
+
 	of_platform_depopulate(&pdev->dev);
 	pci_clear_master(pdev);
 	pci_disable_device(pdev);
