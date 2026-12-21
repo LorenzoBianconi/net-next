@@ -1220,8 +1220,8 @@ static void tc9564_dwmac_vf_remove(struct pci_dev *pdev)
 	free_irq(pci_irq_vector(pdev, 0), hw);
 	cancel_work_sync(&hw->pf_work);
 
-	if (READ_ONCE(hw->pf_ready))
-		tc9564_dwmac_vf_release_msg(hw);
+	/* Not sent if the PF is down, it has already dropped the VF state */
+	tc9564_dwmac_vf_release_msg(hw);
 
 	/* unregister_netdev() runs tc9564_dwmac_vf_stop() that does not touch
 	 * the eMAC if the PF is down.
