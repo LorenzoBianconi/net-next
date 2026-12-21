@@ -347,17 +347,27 @@ static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
 				       u32 chan, int fifosz, u8 qmode)
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u32 val, tc;
 
 	dwxgmac2_dma_tx_mode(priv, ioaddr, mode, hw->chan, fifosz, qmode);
 
+	if (qmode != MTL_QUEUE_DCB)
+		return;
+
 	/* In DCB mode the queue is scheduled as traffic class Q2TCMAP, which
-	 * dwxgmac2_dma_tx_mode() sets to the DMA channel. A zero WRR weight
-	 * would starve that TC, so program a nonzero weight for it.
+	 * dwxgmac2_dma_tx_mode() sets to the DMA channel. TC9564 implements
+	 * fewer traffic classes (5) than DMA channels (8), and a queue mapped
+	 * to a non-existent TC is never scheduled. Map the VF channels beyond
+	 * the last TC to the last one.
 	 */
-	if (qmode == MTL_QUEUE_DCB)
-		stmmac_set_mtl_tx_queue_weight(priv, priv->hw,
-				priv->plat->tx_queues_cfg[0].weight,
-				hw->chan);
+	tc = min(hw->chan, priv->dma_cap.numtc - 1);
+	val = readl(ioaddr + XGMAC_MTL_TXQ_OPMODE(hw->chan));
+	val = u32_replace_bits(val, tc, XGMAC_Q2TCMAP);
+	writel(val, ioaddr + XGMAC_MTL_TXQ_OPMODE(hw->chan));
+
+	/* A zero WRR weight would starve the TC, so program a nonzero one */
+	stmmac_set_mtl_tx_queue_weight(priv, priv->hw,
+				       priv->plat->tx_queues_cfg[0].weight, tc);
 }
 
 static void tc9564_dwmac_vf_enable_dma_irq(struct stmmac_priv *priv,
