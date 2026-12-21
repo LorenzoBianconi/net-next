@@ -570,21 +570,6 @@ static int tc9564_dwmac_mbox_write_ack(struct tc9564_data *td,
 				 TC9564_MBOX_MSG_LEN(sizeof(msg->ack)));
 }
 
-static int tc9564_dwmac_mbox_set_macaddr(struct tc9564_data *td,
-					 enum tc9564_mbox_msg_type src,
-					 const u8 *addr)
-{
-	struct net_device *ndev = dev_get_drvdata(td->dev);
-	struct stmmac_priv *priv = netdev_priv(ndev);
-
-	if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2)
-		return -EINVAL;
-
-	stmmac_set_umac_addr(priv, priv->hw, addr, src);
-
-	return 0;
-}
-
 static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 				  enum tc9564_mbox_msg_type src)
 {
@@ -606,15 +591,18 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 	case TC9564_MBOX_OP_VF_GET_LINK_STATUS:
 		break;
 	case TC9564_MBOX_OP_ADD_MAC_ADDR: {
+		struct net_device *ndev = dev_get_drvdata(td->dev);
+		struct stmmac_priv *priv = netdev_priv(ndev);
 		u8 addr[ETH_ALEN];
 
 		if (msg.data.tlv.len != TC9564_MBOX_OP_ADD_MAC_ADDR_LEN)
 			return -EINVAL;
 
+		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2)
+			return -EINVAL;
+
 		ether_addr_copy(addr, msg.data.p);
-		ret = tc9564_dwmac_mbox_set_macaddr(td, src, addr);
-		if (ret)
-			return ret;
+		stmmac_set_umac_addr(priv, priv->hw, addr, src);
 		break;
 	}
 	case TC9564_MBOX_OP_GET_DMA_CHAN:
