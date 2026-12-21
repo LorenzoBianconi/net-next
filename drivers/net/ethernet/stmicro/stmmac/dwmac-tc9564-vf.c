@@ -1062,15 +1062,9 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 	if (!plat)
 		return NULL;
 
-	plat->mdio_bus_data = devm_kzalloc(&pdev->dev,
-					   sizeof(*plat->mdio_bus_data),
-					   GFP_KERNEL);
-	if (!plat->mdio_bus_data)
-		return NULL;
-
-	plat->mdio_bus_data->name = "dwmac-tc9564-vf";
-	/* The MDIO bus id must be unique for each VF */
-	plat->bus_id = (pci_domain_nr(pdev->bus) << 16) | pci_dev_id(pdev);
+	/* The MDIO controller and the PHY are owned by the PF: do not set
+	 * mdio_bus_data, so the VF does not register an MDIO bus.
+	 */
 	hw->dev = &pdev->dev;
 
 	plat->bsp_priv = hw;
