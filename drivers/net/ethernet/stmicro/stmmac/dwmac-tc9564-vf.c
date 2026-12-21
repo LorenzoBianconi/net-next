@@ -815,6 +815,8 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 		return NULL;
 
 	plat->mdio_bus_data->name = "dwmac-tc9564-vf";
+	/* The MDIO bus id must be unique for each VF */
+	plat->bus_id = (pci_domain_nr(pdev->bus) << 16) | pci_dev_id(pdev);
 	hw->dev = &pdev->dev;
 
 	plat->bsp_priv = hw;
