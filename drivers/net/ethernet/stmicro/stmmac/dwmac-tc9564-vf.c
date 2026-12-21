@@ -855,7 +855,7 @@ static void tc9564_dwmac_vf_pf_work(struct work_struct *work)
 {
 	struct tc9564_vf *hw = container_of(work, struct tc9564_vf, pf_work);
 	struct net_device *dev = dev_get_drvdata(hw->dev);
-	unsigned long events = = xchg(&hw->pf_events, 0);
+	unsigned long events = xchg(&hw->pf_events, 0);
 
 	rtnl_lock();
 
