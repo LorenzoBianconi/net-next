@@ -785,9 +785,14 @@ static void tc9564_dwmac_vf_mbox_irq_start(struct tc9564_vf *hw)
 static void tc9564_dwmac_vf_set_features(struct stmmac_priv *priv)
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	bool coe_unsupported = hw->chan >= TC9564_TX_COE_QUEUES;
 
-	priv->plat->tx_queues_cfg[0].coe_unsupported =
-		hw->chan >= TC9564_TX_COE_QUEUES;
+	if (priv->plat->tx_queues_cfg[0].coe_unsupported == coe_unsupported)
+		return;
+
+	priv->plat->tx_queues_cfg[0].coe_unsupported = coe_unsupported;
+	/* Update SG, see tc9564_dwmac_vf_fix_features() */
+	netdev_update_features(priv->dev);
 }
 
 static int tc9564_dwmac_vf_up(struct net_device *dev)
@@ -1102,6 +1107,23 @@ static int tc9564_dwmac_vf_ndo_init(struct net_device *dev)
 	return 0;
 }
 
+static netdev_features_t tc9564_dwmac_vf_fix_features(struct net_device *dev,
+						      netdev_features_t features)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+
+	features = stmmac_netdev_ops.ndo_fix_features(dev, features);
+	/* Without TX checksum insertion, the stack segments and checksums
+	 * the GSO skbs in software. Large bursts of segments saturate the
+	 * CPU and make the throughput unstable: let TCP build linear MSS
+	 * sized skbs instead.
+	 */
+	if (priv->plat->tx_queues_cfg[0].coe_unsupported)
+		features &= ~NETIF_F_SG;
+
+	return features;
+}
+
 static int tc9564_dwmac_vf_ndo_set_features(struct net_device *dev,
 					    netdev_features_t features)
 {
@@ -1125,6 +1147,7 @@ static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 	 */
 	hw->ndev_ops.ndo_set_mac_address = tc9564_dwmac_vf_set_mac_address;
 	hw->ndev_ops.ndo_init = tc9564_dwmac_vf_ndo_init;
+	hw->ndev_ops.ndo_fix_features = tc9564_dwmac_vf_fix_features;
 	hw->ndev_ops.ndo_set_features = tc9564_dwmac_vf_ndo_set_features;
 	hw->ndev_ops.ndo_vlan_rx_add_vid = NULL;
 	hw->ndev_ops.ndo_vlan_rx_kill_vid = NULL;
