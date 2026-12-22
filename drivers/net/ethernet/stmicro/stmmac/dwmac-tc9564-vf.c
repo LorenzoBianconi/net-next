@@ -774,7 +774,10 @@ static void tc9564_dwmac_vf_mbox_irq_enable(struct tc9564_vf *hw, bool enable)
 
 /* Called on ndo_open and on resume: the VF MSI configuration is lost if the
  * device was powered off. The VF DMA channel is stopped here, so only the mbox
- * source is enabled.
+ * source is enabled. The mbox interrupt is then kept enabled until the VF is
+ * removed: the PF notifications received by a closed or suspended VF are
+ * ignored, and a TC9564_MBOX_OP_PF_DOWN sent before the PF processes
+ * TC9564_MBOX_OP_VF_RELEASE is acked.
  */
 static void tc9564_dwmac_vf_mbox_irq_start(struct tc9564_vf *hw)
 {
@@ -992,8 +995,6 @@ static int tc9564_dwmac_vf_open(struct net_device *dev)
 		 */
 		tc9564_dwmac_vf_mbox_irq_start(hw);
 		ret = tc9564_dwmac_vf_up(dev);
-		if (ret)
-			tc9564_dwmac_vf_mbox_irq_enable(hw, false);
 	}
 	if (ret)
 		pm_runtime_put(priv->device);
@@ -1014,9 +1015,8 @@ static int tc9564_dwmac_vf_stop(struct net_device *dev)
 			tc9564_dwmac_vf_down(dev);
 			tc9564_dwmac_vf_release_msg(hw);
 		}
-		tc9564_dwmac_vf_mbox_irq_enable(hw, false);
 	}
-	/* A closed VF does not receive TC9564_MBOX_OP_PF_READY: attach the
+	/* A closed VF ignores TC9564_MBOX_OP_PF_READY: attach the
 	 * netdev detached by TC9564_MBOX_OP_PF_DOWN, the next ndo_open
 	 * registers again with the PF.
 	 */
@@ -1371,11 +1371,11 @@ static void tc9564_dwmac_vf_remove(struct pci_dev *pdev)
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
 	/* unregister_netdev() runs tc9564_dwmac_vf_stop() that stops the VF
-	 * DMA channel, unregisters from the PF and disables the mbox
-	 * interrupt.
+	 * DMA channel and unregisters from the PF.
 	 */
 	stmmac_dvr_remove(&pdev->dev);
 
+	tc9564_dwmac_vf_mbox_irq_enable(hw, false);
 	free_irq(pci_irq_vector(pdev, 0), hw);
 	/* Ack a PF_DOWN received before the mbox interrupt was disabled */
 	flush_work(&hw->pf_work);
@@ -1388,9 +1388,9 @@ static int tc9564_dwmac_vf_suspend(struct device *dev)
 	struct stmmac_priv *priv = netdev_priv(ndev);
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 
-	/* The PF may suspend before or after the VF: the VF stays down until
-	 * it is resumed and the PF is ready. The VF unregisters from the PF
-	 * and keeps the mbox interrupt enabled to receive PF_READY.
+	/* The VF unregisters from the PF and stays down until it is resumed
+	 * and registers again. The mbox interrupt is kept enabled, see
+	 * tc9564_dwmac_vf_mbox_irq_start().
 	 */
 	guard(mutex)(&hw->lock);
 	set_bit(TC9564_VF_STATE_SUSPENDED, &hw->state);
