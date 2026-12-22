@@ -7,7 +7,6 @@
 #include <linux/pm_runtime.h>
 #include <linux/rtnetlink.h>
 #include <linux/workqueue.h>
-#include <net/xdp.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
@@ -1069,7 +1068,9 @@ static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 	hw->ndev_ops = stmmac_netdev_ops;
 	hw->ndev_ops.ndo_open = tc9564_dwmac_vf_open;
 	hw->ndev_ops.ndo_stop = tc9564_dwmac_vf_stop;
-	/* XDP and AF_XDP setup */
+	/* XDP and AF_XDP setup. stmmac does not advertise the XDP features
+	 * without ndo_bpf.
+	 */
 	hw->ndev_ops.ndo_bpf = NULL;
 	hw->ndev_ops.ndo_xdp_xmit = NULL;
 	hw->ndev_ops.ndo_xsk_wakeup = NULL;
@@ -1298,9 +1299,6 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
 	if (ret)
 		goto error_free_mbox_irq;
-
-	/* XDP is not supported, see tc9564_dwmac_vf_netdev_setup() */
-	xdp_set_features_flag(dev_get_drvdata(&pdev->dev), 0);
 
 	return 0;
 
