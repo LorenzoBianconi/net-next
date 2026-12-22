@@ -8173,8 +8173,13 @@ static int __stmmac_dvr_probe(struct device *device,
 	ndev->hw_features = NETIF_F_SG | NETIF_F_RXCSUM;
 	if (priv->plat->tx_coe)
 		ndev->hw_features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
-	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
-			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
+	/* The glue driver may drop the XDP support overriding the netdev
+	 * ops in mac_setup()
+	 */
+	if (ndev->netdev_ops->ndo_bpf)
+		ndev->xdp_features = NETDEV_XDP_ACT_BASIC |
+				     NETDEV_XDP_ACT_REDIRECT |
+				     NETDEV_XDP_ACT_XSK_ZEROCOPY;
 
 	/* Default qdisc num_tx_queues */
 	priv->xmit_qdisc.num_tx_queues = priv->plat->tx_queues_to_use;
