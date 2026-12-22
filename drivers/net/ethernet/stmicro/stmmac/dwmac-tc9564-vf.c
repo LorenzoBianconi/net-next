@@ -7,6 +7,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/rtnetlink.h>
 #include <linux/workqueue.h>
+#include <net/xdp.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
 #include "dwmac-tc9564-mbox.h"
@@ -74,6 +75,7 @@ struct tc9564_vf {
 	struct stmmac_dma_ops dma;
 	struct stmmac_ops mac;
 	struct net_device_ops ndev_ops;
+	struct ethtool_ops ethtool_ops;
 };
 
 static int tc9564_dwmac_vf_mbox_get_index(struct tc9564_vf *hw,
@@ -1030,6 +1032,62 @@ static void tc9564_dwmac_vf_set_filter(struct mac_device_info *hw,
 {
 }
 
+static int tc9564_dwmac_vf_set_ringparam(struct net_device *dev,
+					 struct ethtool_ringparam *ring,
+					 struct kernel_ethtool_ringparam *kring,
+					 struct netlink_ext_ack *extack)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	bool running;
+
+	if (ring->rx_mini_pending || ring->rx_jumbo_pending ||
+	    ring->rx_pending < DMA_MIN_RX_SIZE ||
+	    ring->rx_pending > DMA_MAX_RX_SIZE ||
+	    !is_power_of_2(ring->rx_pending) ||
+	    ring->tx_pending < DMA_MIN_TX_SIZE ||
+	    ring->tx_pending > DMA_MAX_TX_SIZE ||
+	    !is_power_of_2(ring->tx_pending))
+		return -EINVAL;
+
+	/* stmmac_set_ringparam() restarts the interface through the stmmac
+	 * open/release, bypassing ndo_open/ndo_stop and resetting the shared
+	 * eMAC: restart only the VF DMA channel. Synchronize with
+	 * TC9564_MBOX_OP_PF_DOWN processing.
+	 */
+	guard(mutex)(&hw->lock);
+
+	running = test_bit(TC9564_VF_STATE_UP, &hw->state);
+	if (running) {
+		tc9564_dwmac_vf_down(dev);
+		tc9564_dwmac_vf_release_msg(hw);
+	}
+
+	priv->dma_conf.dma_rx_size = ring->rx_pending;
+	priv->dma_conf.dma_tx_size = ring->tx_pending;
+
+	return running ? tc9564_dwmac_vf_up(dev) : 0;
+}
+
+static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
+					 struct net_device *dev)
+{
+	hw->ndev_ops = stmmac_netdev_ops;
+	hw->ndev_ops.ndo_open = tc9564_dwmac_vf_open;
+	hw->ndev_ops.ndo_stop = tc9564_dwmac_vf_stop;
+	/* XDP and AF_XDP setup */
+	hw->ndev_ops.ndo_bpf = NULL;
+	hw->ndev_ops.ndo_xdp_xmit = NULL;
+	hw->ndev_ops.ndo_xsk_wakeup = NULL;
+	dev->netdev_ops = &hw->ndev_ops;
+
+	hw->ethtool_ops = *dev->ethtool_ops;
+	hw->ethtool_ops.set_ringparam = tc9564_dwmac_vf_set_ringparam;
+	/* The VF owns a single DMA channel */
+	hw->ethtool_ops.set_channels = NULL;
+	dev->ethtool_ops = &hw->ethtool_ops;
+}
+
 static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 {
 	struct stmmac_priv *priv = p;
@@ -1066,10 +1124,7 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 	hw->desc.set_sec_addr = tc9564_dwmac_vf_desc_set_sec_addr;
 	mac->desc = &hw->desc;
 
-	hw->ndev_ops = stmmac_netdev_ops;
-	hw->ndev_ops.ndo_open = tc9564_dwmac_vf_open;
-	hw->ndev_ops.ndo_stop = tc9564_dwmac_vf_stop;
-	priv->dev->netdev_ops = &hw->ndev_ops;
+	tc9564_dwmac_vf_netdev_setup(hw, priv->dev);
 
 	priv->hw = mac;
 
@@ -1132,6 +1187,11 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 	plat->phy_interface = PHY_INTERFACE_MODE_SGMII;
 	plat->max_speed = 10000;
 	plat->mac_port_sel_speed = 10000;
+	/* Jumbo frames are configured in the shared MAC by the PF, and
+	 * stmmac_change_mtu() restarts the interface, resetting the shared
+	 * eMAC, if the old or the new MTU is above ETH_DATA_LEN.
+	 */
+	plat->maxmtu = ETH_DATA_LEN;
 
 	plat->mac_setup = tc9564_dwmac_vf_mac_setup;
 
@@ -1244,6 +1304,9 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
 	if (ret)
 		goto error_free_mbox_irq;
+
+	/* XDP is not supported, see tc9564_dwmac_vf_netdev_setup() */
+	xdp_set_features_flag(dev_get_drvdata(&pdev->dev), 0);
 
 	return 0;
 
