@@ -625,8 +625,14 @@ static void tc9564_dwmac_vf_enable_sph(struct stmmac_priv *priv,
 				       u32 chan)
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u32 val;
 
-	dwxgmac2_enable_sph(priv, ioaddr, enable, hw->chan);
+	val = readl(ioaddr + XGMAC_DMA_CH_CONTROL(hw->chan));
+	if (enable)
+		val |= XGMAC_SPH;
+	else
+		val &= ~XGMAC_SPH;
+	writel(val, ioaddr + XGMAC_DMA_CH_CONTROL(hw->chan));
 }
 
 static int tc9564_dwmac_vf_enable_tbs(struct stmmac_priv *priv,
@@ -634,8 +640,15 @@ static int tc9564_dwmac_vf_enable_tbs(struct stmmac_priv *priv,
 				      u32 chan)
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u32 val;
 
-	return dwxgmac2_enable_tbs(priv, ioaddr, enable, hw->chan);
+	if (enable)
+		return -EOPNOTSUPP;
+
+	val = readl(ioaddr + XGMAC_DMA_CH_TX_CONTROL(hw->chan));
+	writel(val & ~XGMAC_EDSE, ioaddr + XGMAC_DMA_CH_TX_CONTROL(hw->chan));
+
+	return 0;
 }
 
 static void tc9564_dwmac_vf_desc_set_addr(struct dma_desc *p, dma_addr_t addr)
