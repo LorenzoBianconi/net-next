@@ -452,13 +452,20 @@ static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
 	 * fewer traffic classes (5) than DMA channels (8), and a queue mapped
 	 * to a non-existent TC is never scheduled. Map the VF channels beyond
 	 * the last TC to the last one.
+	 * The VFs use the DMA channels following the PF ones: if the PF uses
+	 * more than numtc - TC9564_MAX_ID_VF queues (2 on TC9564), some VFs
+	 * share the last TC and its bandwidth.
 	 */
 	tc = min(hw->chan, priv->dma_cap.numtc - 1);
 	val = readl(ioaddr + XGMAC_MTL_TXQ_OPMODE(hw->chan));
 	val = u32_replace_bits(val, tc, XGMAC_Q2TCMAP);
 	writel(val, ioaddr + XGMAC_MTL_TXQ_OPMODE(hw->chan));
 
-	/* A zero WRR weight would starve the TC, so program a nonzero one */
+	/* A zero WRR weight would starve the TC, so program a nonzero one.
+	 * The TC algorithm is configured by the PF, and only if it uses more
+	 * than one TX queue: otherwise the VF TCs keep the reset TX selection
+	 * algorithm and the weight is not used.
+	 */
 	stmmac_set_mtl_tx_queue_weight(priv, priv->hw,
 				       priv->plat->tx_queues_cfg[0].weight, tc);
 }
