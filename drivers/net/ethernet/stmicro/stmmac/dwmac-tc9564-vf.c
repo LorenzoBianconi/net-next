@@ -1041,13 +1041,7 @@ static int tc9564_dwmac_vf_set_ringparam(struct net_device *dev,
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	bool running;
 
-	if (ring->rx_mini_pending || ring->rx_jumbo_pending ||
-	    ring->rx_pending < DMA_MIN_RX_SIZE ||
-	    ring->rx_pending > DMA_MAX_RX_SIZE ||
-	    !is_power_of_2(ring->rx_pending) ||
-	    ring->tx_pending < DMA_MIN_TX_SIZE ||
-	    ring->tx_pending > DMA_MAX_TX_SIZE ||
-	    !is_power_of_2(ring->tx_pending))
+	if (!tc9564_ringparam_valid(ring))
 		return -EINVAL;
 
 	/* stmmac_set_ringparam() restarts the interface through the stmmac

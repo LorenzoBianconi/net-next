@@ -124,6 +124,8 @@ static const char * const tc9564_reset_names[] = {
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
  * @ndev_ops:		netdev operations wrapping stmmac_netdev_ops
+ * @stmmac_ethtool_ops:	stmmac ethtool operations
+ * @ethtool_ops:	ethtool operations wrapping @stmmac_ethtool_ops
  */
 struct tc9564_data {
 	struct device *dev;
@@ -155,6 +157,8 @@ struct tc9564_data {
 	struct stmmac_ops mac;
 
 	struct net_device_ops ndev_ops;
+	const struct ethtool_ops *stmmac_ethtool_ops;
+	struct ethtool_ops ethtool_ops;
 };
 
 struct tc9564_mac_speed {
@@ -423,14 +427,17 @@ static void tc9564_fix_mac_speed(void *bsp_priv, phy_interface_t interface,
 }
 
 /* Assign the DMA channels following the PF ones to the VFs */
-static void tc9564_rsc_mng_init(struct tc9564_data *td)
+/* Assign the DMA channels following the PF ones to the VFs. Clear the other
+ * channels, since the PF queue number can be changed at runtime.
+ */
+static void tc9564_rsc_mng_init(struct tc9564_data *td, u32 max_chan)
 {
-	u32 val, max_chan;
+	u32 val;
 	int i;
 
-	max_chan = max(td->plat->tx_queues_to_use, td->plat->rx_queues_to_use);
-	for (i = 0; i < max_chan + TC9564_MAX_ID_VF; i++) {
-		val = i >= max_chan ? i + 1 - max_chan : 0;
+	for (i = 0; i < RSC_MNG_MAX_DMA_CHAN; i++) {
+		val = i >= max_chan && i < max_chan + TC9564_MAX_ID_VF ?
+		      i + 1 - max_chan : 0;
 		regmap_update_bits(td->br_regmap, REG_RSC_MNG_CTRL_ADDR,
 				   RSC_MNG_DMA_CHAN_MASK(i),
 				   field_prep(RSC_MNG_DMA_CHAN_MASK(i), val));
@@ -454,7 +461,8 @@ static int tc9564_dwmac_resume(struct device *dev, void *bsp_priv)
 
 	tc9564_mac_enable(td);
 	/* The channel assignment may be lost if the device was powered off */
-	tc9564_rsc_mng_init(td);
+	tc9564_rsc_mng_init(td, max(td->plat->tx_queues_to_use,
+				    td->plat->rx_queues_to_use));
 	if (td->mbox_irq > 0)
 		enable_irq(td->mbox_irq);
 
@@ -813,6 +821,124 @@ static int tc9564_dwmac_stop(struct net_device *dev)
 	return stmmac_netdev_ops.ndo_stop(dev);
 }
 
+/* The callbacks below restart the PF interface through the stmmac
+ * open/release, bypassing ndo_open/ndo_stop: the stmmac release disables
+ * the shared MAC before the eMAC reset notifies the VFs, and the VFs are
+ * never restarted. Stop the VFs before the restart and restart them once
+ * the shared eMAC is configured again. The VFs are restarted even if the
+ * stmmac callback fails, since the PF interface is still running.
+ */
+static int tc9564_dwmac_change_mtu(struct net_device *dev, int new_mtu)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_data *td = priv->plat->bsp_priv;
+	bool restart;
+	int ret;
+
+	/* stmmac_change_mtu() restarts the interface only if the old or the
+	 * new MTU is above ETH_DATA_LEN, and it does not support jumbo frames
+	 * with XDP.
+	 */
+	restart = netif_running(dev) &&
+		  (dev->mtu > ETH_DATA_LEN || new_mtu > ETH_DATA_LEN) &&
+		  !(stmmac_xdp_is_enabled(priv) && new_mtu > ETH_DATA_LEN);
+	if (restart)
+		tc9564_dwmac_notify_vfs_down(td);
+
+	ret = stmmac_netdev_ops.ndo_change_mtu(dev, new_mtu);
+
+	if (restart)
+		tc9564_dwmac_notify_vfs_ready(td);
+
+	return ret;
+}
+
+static int tc9564_dwmac_bpf(struct net_device *dev, struct netdev_bpf *bpf)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_data *td = priv->plat->bsp_priv;
+	bool restart;
+	int ret;
+
+	/* stmmac_xdp_set_prog() restarts the interface only when an XDP
+	 * program is installed or removed, and it does not support jumbo
+	 * frames.
+	 */
+	restart = bpf->command == XDP_SETUP_PROG && netif_running(dev) &&
+		  !!priv->xdp_prog != !!bpf->prog &&
+		  !(bpf->prog && dev->mtu > ETH_DATA_LEN);
+	if (restart)
+		tc9564_dwmac_notify_vfs_down(td);
+
+	ret = stmmac_netdev_ops.ndo_bpf(dev, bpf);
+
+	if (restart)
+		tc9564_dwmac_notify_vfs_ready(td);
+
+	return ret;
+}
+
+static int tc9564_dwmac_set_ringparam(struct net_device *dev,
+				      struct ethtool_ringparam *ring,
+				      struct kernel_ethtool_ringparam *kring,
+				      struct netlink_ext_ack *extack)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_data *td = priv->plat->bsp_priv;
+	bool running = netif_running(dev);
+	int ret;
+
+	if (!tc9564_ringparam_valid(ring))
+		return -EINVAL;
+
+	if (running)
+		tc9564_dwmac_notify_vfs_down(td);
+
+	ret = td->stmmac_ethtool_ops->set_ringparam(dev, ring, kring, extack);
+
+	if (running)
+		tc9564_dwmac_notify_vfs_ready(td);
+
+	return ret;
+}
+
+static int tc9564_dwmac_set_channels(struct net_device *dev,
+				     struct ethtool_channels *chan)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_data *td = priv->plat->bsp_priv;
+	bool running = netif_running(dev);
+	u32 max_chan;
+	int ret;
+
+	/* The VFs use the DMA channels following the PF ones */
+	max_chan = max(chan->rx_count, chan->tx_count);
+	if (max_chan + TC9564_MAX_ID_VF > RSC_MNG_MAX_DMA_CHAN)
+		return -EINVAL;
+
+	if (chan->rx_count > priv->dma_cap.number_rx_queues ||
+	    chan->tx_count > priv->dma_cap.number_tx_queues ||
+	    !chan->rx_count || !chan->tx_count)
+		return -EINVAL;
+
+	/* The VFs register again once restarted, so they get the new DMA
+	 * channel in the TC9564_MBOX_OP_VF_REGISTER reply.
+	 */
+	if (running)
+		tc9564_dwmac_notify_vfs_down(td);
+
+	tc9564_rsc_mng_init(td, max_chan);
+	ret = td->stmmac_ethtool_ops->set_channels(dev, chan);
+	if (ret) /* restore the channel assignment of the PF queue number */
+		tc9564_rsc_mng_init(td, max(td->plat->tx_queues_to_use,
+					    td->plat->rx_queues_to_use));
+
+	if (running)
+		tc9564_dwmac_notify_vfs_ready(td);
+
+	return ret;
+}
+
 /*
  * Use mac_setup to apply the override methods above.
  *
@@ -853,7 +979,15 @@ static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
 	td->ndev_ops = stmmac_netdev_ops;
 	td->ndev_ops.ndo_open = tc9564_dwmac_open;
 	td->ndev_ops.ndo_stop = tc9564_dwmac_stop;
+	td->ndev_ops.ndo_change_mtu = tc9564_dwmac_change_mtu;
+	td->ndev_ops.ndo_bpf = tc9564_dwmac_bpf;
 	priv->dev->netdev_ops = &td->ndev_ops;
+
+	td->stmmac_ethtool_ops = priv->dev->ethtool_ops;
+	td->ethtool_ops = *td->stmmac_ethtool_ops;
+	td->ethtool_ops.set_ringparam = tc9564_dwmac_set_ringparam;
+	td->ethtool_ops.set_channels = tc9564_dwmac_set_channels;
+	priv->dev->ethtool_ops = &td->ethtool_ops;
 
 	return 0;
 }
@@ -1107,7 +1241,7 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 				     "too many DMA channels: %u\n", max_chan);
 
 	tc9564_mac_enable(td);
-	tc9564_rsc_mng_init(td);
+	tc9564_rsc_mng_init(td, max_chan);
 
 	ret = stmmac_dvr_probe(dev, td->plat, &td->res);
 	if (ret) {

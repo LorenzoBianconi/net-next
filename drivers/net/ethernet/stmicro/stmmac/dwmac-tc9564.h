@@ -8,10 +8,14 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/ethtool.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/log2.h>
 #include <linux/types.h>
 #include <linux/units.h>
+
+#include "common.h"
 
 /* eMAC registers used for DA-based queue -> DMA channel routing */
 #define TC9564_EXT_REG			0x140
@@ -59,6 +63,18 @@ static inline int tc9564_ind_acc_write(void __iomem *ioaddr, u32 offset, u32 val
 	return readl_poll_timeout_atomic(ioaddr + TC9564_INDR_ACC_CTRL, ctrl,
 					 !(ctrl & TC9564_INDR_ACC_OB),
 					 1, 10 * USEC_PER_MSEC);
+}
+
+/* Same checks as stmmac_set_ringparam() */
+static inline bool tc9564_ringparam_valid(const struct ethtool_ringparam *ring)
+{
+	return !ring->rx_mini_pending && !ring->rx_jumbo_pending &&
+	       ring->rx_pending >= DMA_MIN_RX_SIZE &&
+	       ring->rx_pending <= DMA_MAX_RX_SIZE &&
+	       is_power_of_2(ring->rx_pending) &&
+	       ring->tx_pending >= DMA_MIN_TX_SIZE &&
+	       ring->tx_pending <= DMA_MAX_TX_SIZE &&
+	       is_power_of_2(ring->tx_pending);
 }
 
 static inline void tc9564_enable_da_map(void __iomem *ioaddr)
