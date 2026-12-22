@@ -56,6 +56,7 @@ struct tc9564_mbox_msg {
 
 #define TC9564_MBOX_OP_ADD_MAC_ADDR_LEN		10
 #define TC9564_MBOX_OP_VF_REGISTER_LEN		1
+#define TC9564_MBOX_OP_GET_MTU_LEN		2
 
 enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_ADD_MAC_ADDR		= 0x01,
@@ -102,6 +103,8 @@ enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_VF_REGISTER		= 0x39,
 	/* VF -> PF: check the PF driver is bound, no side effect */
 	TC9564_MBOX_OP_PING			= 0x3a,
+	/* VF -> PF: get the PF MTU (le16), the VF must be registered */
+	TC9564_MBOX_OP_GET_MTU			= 0x3b,
 	TC9564_MBOX_OP_ACK_MSG			= 0xff,
 };
 

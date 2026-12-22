@@ -24,6 +24,7 @@
 #include <linux/stmmac.h>
 #include <linux/types.h>
 #include <linux/units.h>
+#include <linux/unaligned.h>
 
 #include <soc/toshiba/tc9564-dwmac.h>
 
@@ -720,6 +721,24 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 
 		msg.ack.p[0] = tc9564_dwmac_vf_chan(td, src);
 		msg.ack.tlv.len = TC9564_MBOX_OP_VF_REGISTER_LEN;
+		break;
+	}
+	case TC9564_MBOX_OP_GET_MTU: {
+		struct net_device *ndev = dev_get_drvdata(td->dev);
+
+		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2) {
+			err = -EINVAL;
+			break;
+		}
+
+		/* The PF MTU does not change while the VF is registered */
+		if (!test_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active)) {
+			err = -ENETDOWN;
+			break;
+		}
+
+		put_unaligned_le16(READ_ONCE(ndev->mtu), msg.ack.p);
+		msg.ack.tlv.len = TC9564_MBOX_OP_GET_MTU_LEN;
 		break;
 	}
 	case TC9564_MBOX_OP_VF_RELEASE:

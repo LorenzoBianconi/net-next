@@ -8,6 +8,7 @@
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/rtnetlink.h>
+#include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <soc/toshiba/tc9564-dwmac.h>
 
@@ -382,6 +383,51 @@ error_release:
 	tc9564_dwmac_vf_release_msg(hw);
 
 	return ret;
+}
+
+/* Store and forward mode: the frame must fit the VF MTL TX queue FIFO */
+#define TC9564_VF_TX_FIFO_SIZE	4096
+#define TC9564_VF_MAX_MTU	(TC9564_VF_TX_FIFO_SIZE - VLAN_ETH_HLEN - \
+				 ETH_FCS_LEN)
+
+static int tc9564_dwmac_vf_update_max_mtu(struct tc9564_vf *hw,
+					  struct net_device *dev)
+{
+	struct tc9564_mbox_msg msg = {
+		.data = {
+			.tlv = {
+				.type = TC9564_MBOX_OP_GET_MTU,
+			},
+		},
+	};
+	unsigned int max_mtu;
+	int ret;
+
+	ASSERT_RTNL();
+
+	ret = tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
+	if (ret == -EIO) /* rejected by the PF */
+		return -ENETDOWN;
+	if (ret)
+		return ret;
+
+	if (msg.ack.tlv.len != TC9564_MBOX_OP_GET_MTU_LEN)
+		return -EOPNOTSUPP;
+
+	/* The MAC frame size limit is configured by the PF */
+	max_mtu = min(get_unaligned_le16(msg.ack.p), TC9564_VF_MAX_MTU);
+	if (max_mtu < ETH_MIN_MTU)
+		return -EINVAL;
+
+	dev->max_mtu = max_mtu;
+	if (dev->mtu > max_mtu) {
+		netdev_info(dev, "MTU %u above the PF one, set it to %u\n",
+			    dev->mtu, max_mtu);
+		WRITE_ONCE(dev->mtu, max_mtu);
+		call_netdevice_notifiers(NETDEV_CHANGEMTU, dev);
+	}
+
+	return 0;
 }
 
 static void tc9564_dwmac_vf_init_chan(struct stmmac_priv *priv,
@@ -834,6 +880,10 @@ static int tc9564_dwmac_vf_up(struct net_device *dev)
 
 	tc9564_dwmac_vf_set_features(priv);
 
+	ret = tc9564_dwmac_vf_update_max_mtu(hw, dev);
+	if (ret)
+		goto error_release;
+
 	dma_conf = stmmac_setup_dma_desc(priv, dev->mtu);
 	if (IS_ERR(dma_conf)) {
 		ret = PTR_ERR(dma_conf);
@@ -1043,6 +1093,8 @@ static int tc9564_dwmac_vf_stop(struct net_device *dev)
 	 * registers again with the PF.
 	 */
 	netif_device_attach(dev);
+	/* The PF MTU is checked again on the next ndo_open */
+	dev->max_mtu = TC9564_VF_MAX_MTU;
 	pm_runtime_put(priv->device);
 
 	return 0;
@@ -1087,6 +1139,28 @@ static int tc9564_dwmac_vf_set_ringparam(struct net_device *dev,
 
 	priv->dma_conf.dma_rx_size = ring->rx_pending;
 	priv->dma_conf.dma_tx_size = ring->tx_pending;
+
+	return running ? tc9564_dwmac_vf_up(dev) : 0;
+}
+
+static int tc9564_dwmac_vf_change_mtu(struct net_device *dev, int new_mtu)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	bool running;
+
+	/* Restart only the VF DMA channel, the MAC frame size limit is
+	 * configured by the PF.
+	 */
+	guard(mutex)(&hw->lock);
+
+	running = test_bit(TC9564_VF_STATE_UP, &hw->state);
+	if (running) {
+		tc9564_dwmac_vf_down(dev);
+		tc9564_dwmac_vf_release_msg(hw);
+	}
+
+	WRITE_ONCE(dev->mtu, new_mtu);
 
 	return running ? tc9564_dwmac_vf_up(dev) : 0;
 }
@@ -1169,6 +1243,7 @@ static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 	/* The VF must not touch the configuration of the MAC shared with the
 	 * PF: MAC address and VLAN filters, offloads, TC and PTP.
 	 */
+	hw->ndev_ops.ndo_change_mtu = tc9564_dwmac_vf_change_mtu;
 	hw->ndev_ops.ndo_set_mac_address = tc9564_dwmac_vf_set_mac_address;
 	hw->ndev_ops.ndo_init = tc9564_dwmac_vf_ndo_init;
 	hw->ndev_ops.ndo_fix_features = tc9564_dwmac_vf_fix_features;
@@ -1351,7 +1426,7 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 	 * ndo_open, see tc9564_dwmac_vf_set_features().
 	 */
 	plat->flags |= STMMAC_FLAG_TSO_EN;
-	plat->tx_fifo_size = 4096;
+	plat->tx_fifo_size = TC9564_VF_TX_FIFO_SIZE;
 	plat->rx_fifo_size = 4096;
 	plat->tx_queues_cfg[0].mode_to_use = MTL_QUEUE_DCB;
 	plat->rx_queues_cfg[0].mode_to_use = MTL_QUEUE_DCB;
@@ -1360,11 +1435,8 @@ tc9564_dwmac_vf_plat_alloc(struct pci_dev *pdev, struct tc9564_vf *hw)
 	plat->phy_interface = PHY_INTERFACE_MODE_SGMII;
 	plat->max_speed = 10000;
 	plat->mac_port_sel_speed = 10000;
-	/* Jumbo frames are configured in the shared MAC by the PF, and
-	 * stmmac_change_mtu() restarts the interface, resetting the shared
-	 * eMAC, if the old or the new MTU is above ETH_DATA_LEN.
-	 */
-	plat->maxmtu = ETH_DATA_LEN;
+	/* Lowered to the PF MTU in tc9564_dwmac_vf_up() */
+	plat->maxmtu = TC9564_VF_MAX_MTU;
 
 	plat->mac_setup = tc9564_dwmac_vf_mac_setup;
 
