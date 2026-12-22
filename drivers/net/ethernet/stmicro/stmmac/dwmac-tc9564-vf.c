@@ -710,9 +710,7 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	for (i = 0; i < priv->plat->rx_queues_to_use; i++)
 		stmmac_enable_sph(priv, priv->ioaddr, sph_en, i);
 
-	/* VLAN Tag Insertion */
-	if (priv->dma_cap.vlins)
-		stmmac_enable_vlan(priv, priv->hw, STMMAC_VLAN_INSERT);
+	/* VLAN tag insertion is enabled in the shared MAC by the PF */
 
 	/* TBS */
 	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
@@ -1064,6 +1062,52 @@ static int tc9564_dwmac_vf_set_ringparam(struct net_device *dev,
 	return running ? tc9564_dwmac_vf_up(dev) : 0;
 }
 
+static int tc9564_dwmac_vf_set_mac_address(struct net_device *dev, void *p)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	struct sockaddr *addr = p;
+	int ret;
+
+	ret = eth_prepare_mac_addr_change(dev, p);
+	if (ret)
+		return ret;
+
+	/* A stopped VF installs the new address in tc9564_dwmac_vf_up() */
+	guard(mutex)(&hw->lock);
+	if (test_bit(TC9564_VF_STATE_UP, &hw->state)) {
+		ret = tc9564_dwmac_vf_set_macaddr(hw, (const u8 *)addr->sa_data);
+		if (ret)
+			return ret;
+	}
+	eth_commit_mac_addr_change(dev, p);
+
+	return 0;
+}
+
+static int tc9564_dwmac_vf_ndo_init(struct net_device *dev)
+{
+	netdev_features_t vlan_filter = NETIF_F_HW_VLAN_CTAG_FILTER |
+					NETIF_F_HW_VLAN_STAG_FILTER;
+
+	/* Run before the netdev ops checks in register_netdevice(). RX
+	 * checksum, VLAN stripping and VLAN filtering are configured in the
+	 * shared MAC by the PF.
+	 */
+	dev->hw_features &= ~(NETIF_F_RXCSUM | NETIF_F_HW_VLAN_CTAG_RX |
+			      NETIF_F_HW_VLAN_STAG_RX);
+	dev->features &= ~vlan_filter;
+	dev->vlan_features &= ~vlan_filter;
+
+	return 0;
+}
+
+static int tc9564_dwmac_vf_ndo_set_features(struct net_device *dev,
+					    netdev_features_t features)
+{
+	return 0;
+}
+
 static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 					 struct net_device *dev)
 {
@@ -1076,14 +1120,50 @@ static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 	hw->ndev_ops.ndo_bpf = NULL;
 	hw->ndev_ops.ndo_xdp_xmit = NULL;
 	hw->ndev_ops.ndo_xsk_wakeup = NULL;
+	/* The VF must not touch the configuration of the MAC shared with the
+	 * PF: MAC address and VLAN filters, offloads, TC and PTP.
+	 */
+	hw->ndev_ops.ndo_set_mac_address = tc9564_dwmac_vf_set_mac_address;
+	hw->ndev_ops.ndo_init = tc9564_dwmac_vf_ndo_init;
+	hw->ndev_ops.ndo_set_features = tc9564_dwmac_vf_ndo_set_features;
+	hw->ndev_ops.ndo_vlan_rx_add_vid = NULL;
+	hw->ndev_ops.ndo_vlan_rx_kill_vid = NULL;
+	hw->ndev_ops.ndo_setup_tc = NULL;
+	hw->ndev_ops.ndo_hwtstamp_get = NULL;
+	hw->ndev_ops.ndo_hwtstamp_set = NULL;
 	dev->netdev_ops = &hw->ndev_ops;
 
 	hw->ethtool_ops = *dev->ethtool_ops;
 	hw->ethtool_ops.set_ringparam = tc9564_dwmac_vf_set_ringparam;
 	/* The VF owns a single DMA channel */
 	hw->ethtool_ops.set_channels = NULL;
+	/* The MAC, the link, the RSS and the PTP clock are owned by the PF.
+	 * The register dump reads the shared MAC status registers, some of
+	 * them cleared on read.
+	 */
+	hw->ethtool_ops.get_regs = NULL;
+	hw->ethtool_ops.get_regs_len = NULL;
+	hw->ethtool_ops.nway_reset = NULL;
+	hw->ethtool_ops.set_pauseparam = NULL;
+	hw->ethtool_ops.self_test = NULL;
+	hw->ethtool_ops.set_wol = NULL;
+	hw->ethtool_ops.set_eee = NULL;
+	hw->ethtool_ops.set_rxfh = NULL;
+	hw->ethtool_ops.set_link_ksettings = NULL;
+	hw->ethtool_ops.get_ts_info = ethtool_op_get_ts_info;
 	dev->ethtool_ops = &hw->ethtool_ops;
 }
+
+static int tc9564_dwmac_vf_host_irq_status(struct stmmac_priv *priv,
+					   struct stmmac_extra_stats *x)
+{
+	return 0;
+}
+
+static const struct stmmac_hwtimestamp tc9564_dwmac_vf_ptp_ops = {};
+static const struct stmmac_est_ops tc9564_dwmac_vf_est_ops = {};
+static const struct stmmac_tc_ops tc9564_dwmac_vf_tc_ops = {};
+static const struct stmmac_mmc_ops tc9564_dwmac_vf_mmc_ops = {};
 
 static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 {
@@ -1131,7 +1211,16 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 
 	hw->mac = dwxgmac210_ops;
 	hw->mac.set_filter = tc9564_dwmac_vf_set_filter;
+	hw->mac.host_irq_status = tc9564_dwmac_vf_host_irq_status;
+	hw->mac.host_mtl_irq_status = NULL;
+	/* Disable frame preemption, see stmmac_fpe_supported() */
+	hw->mac.fpe_map_preemption_class = NULL;
 	mac->mac = &hw->mac;
+
+	mac->ptp = &tc9564_dwmac_vf_ptp_ops;
+	mac->est = &tc9564_dwmac_vf_est_ops;
+	mac->tc = &tc9564_dwmac_vf_tc_ops;
+	mac->mmc = &tc9564_dwmac_vf_mmc_ops;
 
 	return 0;
 }
