@@ -934,6 +934,11 @@ static void tc9564_dwmac_vf_restore(struct net_device *dev)
 
 	if (!test_bit(TC9564_VF_STATE_UP, &hw->state)) {
 		ret = tc9564_dwmac_vf_up(dev);
+		if (ret == -ENETDOWN) {
+			/* The PF is down, wait for TC9564_MBOX_OP_PF_READY */
+			netdev_dbg(dev, "PF not running, VF not restarted\n");
+			return;
+		}
 		if (ret) {
 			netdev_err(dev, "failed to restart the VF: %d\n", ret);
 			return;
