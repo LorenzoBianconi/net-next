@@ -40,6 +40,11 @@
 #define TC9564_RX_FIFO_SIZE		(46 * SZ_1K)
 #define TC9564_TX_FIFO_SIZE		(46 * SZ_1K)
 
+#define TC9564_NUM_VFS			(TC9564_MBOX_MSG_VF2 - \
+					 TC9564_MBOX_MSG_VF0 + 1)
+/* tc9564_data vf_active bit set while the shared eMAC is running */
+#define TC9564_VF_ACTIVE_RUNNING	TC9564_NUM_VFS
+
 /* Fields and values for the EMACTL registers */
 #define EMAC_SP_SEL_MASK		GENMASK(3, 0)
 #define SP_SEL_2500BASEX		4
@@ -113,7 +118,9 @@ static const char * const tc9564_reset_names[] = {
  * @res:		Structure passed to stmmac_dvr_probe()
  * @mbox_irq:		PF <-> VF mailbox interrupt
  * @mbox_lock:		Serialize the mailbox requests sent by the PF
- * @vf_active:		VFs to notify before stopping the eMAC (bit n = VF n)
+ * @vf_active:		Registered VFs, to notify before stopping the eMAC
+ *			(bit n = VF n), and TC9564_VF_ACTIVE_RUNNING set while
+ *			the shared eMAC is running and the VFs can register
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
  * @ndev_ops:		netdev operations wrapping stmmac_netdev_ops
@@ -588,18 +595,48 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		stmmac_set_umac_addr(priv, priv->hw, addr, src);
 		break;
 	}
-	case TC9564_MBOX_OP_GET_DMA_CHAN:
+	case TC9564_MBOX_OP_PING:
+		/* The VF probe checks the PF driver is bound */
+		break;
+	case TC9564_MBOX_OP_VF_REGISTER: {
+		unsigned long vf_active;
+
+		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2) {
+			err = -EINVAL;
+			break;
+		}
+
+		/* TC9564_VF_ACTIVE_RUNNING is checked together with the
+		 * registration, so the VF is either notified by
+		 * tc9564_dwmac_notify_vfs_down() or rejected here.
+		 */
+		vf_active = READ_ONCE(td->vf_active);
+		do {
+			if (!(vf_active & BIT(TC9564_VF_ACTIVE_RUNNING))) {
+				err = -ENETDOWN;
+				break;
+			}
+		} while (!try_cmpxchg(&td->vf_active, &vf_active,
+				      vf_active | BIT(src - TC9564_MBOX_MSG_VF0)));
+		if (err)
+			break;
+
 		/* The VFs use the DMA channels following the PF ones (see
-		 * tc9564_dwmac_probe()).
+		 * tc9564_dwmac_probe()), so the VF DMA channel changes with
+		 * the PF queue number.
 		 */
 		msg.ack.p[0] = max(td->plat->tx_queues_to_use,
 				   td->plat->rx_queues_to_use);
 		msg.ack.p[0] += src - TC9564_MBOX_MSG_VF0;
-		msg.ack.tlv.len = TC9564_MBOX_OP_GET_DMA_CHAN_LEN;
-		/* The VF driver is up, notify it before stopping the eMAC */
-		set_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active);
+		msg.ack.tlv.len = TC9564_MBOX_OP_VF_REGISTER_LEN;
 		break;
+	}
 	case TC9564_MBOX_OP_VF_RELEASE:
+		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2) {
+			err = -EINVAL;
+			break;
+		}
+
 		clear_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active);
 		break;
 	case TC9564_MBOX_OP_ACK_MSG:
@@ -680,12 +717,16 @@ static int tc9564_dwmac_mbox_send_wait_msg(struct tc9564_data *td,
 
 static void tc9564_dwmac_notify_vfs_down(struct tc9564_data *td)
 {
+	unsigned long vf_active;
 	int i, ret;
 
-	if (td->mbox_irq <= 0)
-		return;
+	/* Reject the new registrations and unregister all the VFs in a single
+	 * atomic update. The VFs register again through
+	 * TC9564_MBOX_OP_VF_REGISTER once they receive TC9564_MBOX_OP_PF_READY.
+	 */
+	vf_active = xchg(&td->vf_active, 0);
 
-	for (i = 0; i <= TC9564_MBOX_MSG_VF2 - TC9564_MBOX_MSG_VF0; i++) {
+	for_each_set_bit(i, &vf_active, TC9564_NUM_VFS) {
 		struct tc9564_mbox_msg msg = {
 			.data = {
 				.tlv = {
@@ -693,12 +734,6 @@ static void tc9564_dwmac_notify_vfs_down(struct tc9564_data *td)
 				},
 			},
 		};
-
-		/* The VF registers again through TC9564_MBOX_OP_GET_DMA_CHAN
-		 * once it receives TC9564_MBOX_OP_PF_READY.
-		 */
-		if (!test_and_clear_bit(i, &td->vf_active))
-			continue;
 
 		ret = tc9564_dwmac_mbox_send_wait_msg(td, &msg,
 						      TC9564_MBOX_MSG_VF0 + i,
@@ -712,6 +747,10 @@ static void tc9564_dwmac_notify_vfs_down(struct tc9564_data *td)
 static void tc9564_dwmac_notify_vfs_ready(struct tc9564_data *td)
 {
 	int i, ret;
+
+	/* Order the eMAC configuration before accepting the registrations */
+	smp_mb__before_atomic();
+	set_bit(TC9564_VF_ACTIVE_RUNNING, &td->vf_active);
 
 	if (td->mbox_irq <= 0)
 		return;
