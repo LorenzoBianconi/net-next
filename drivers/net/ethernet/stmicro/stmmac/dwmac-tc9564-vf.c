@@ -3,6 +3,8 @@
 
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/rtnetlink.h>
@@ -1134,6 +1136,46 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 	return 0;
 }
 
+static int tc9564_dwmac_vf_link_pf(struct pci_dev *pdev)
+{
+	struct device_node *pf_np = dev_of_node(&pci_physfn(pdev)->dev);
+	struct platform_device *pf_pdev = NULL;
+	struct device_link *link;
+
+	/* The PF is not visible if the VF is assigned to a guest */
+	if (!pdev->is_virtfn)
+		return 0;
+
+	for_each_child_of_node_scoped(pf_np, bus) {
+		struct device_node *np __free(device_node) =
+			of_get_compatible_child(bus, "toshiba,tc9564-xgmac");
+
+		if (!np)
+			continue;
+
+		pf_pdev = of_find_device_by_node(np);
+		if (!pf_pdev)
+			return -EPROBE_DEFER;
+		break;
+	}
+
+	if (!pf_pdev)
+		return -ENODEV;
+
+	link = device_link_add(&pdev->dev, &pf_pdev->dev,
+			       DL_FLAG_AUTOPROBE_CONSUMER);
+	put_device(&pf_pdev->dev);
+
+	if (!link)
+		return -EINVAL;
+
+	/* The PF eMAC driver is not bound yet */
+	if (link->status == DL_STATE_DORMANT)
+		return -EPROBE_DEFER;
+
+	return 0;
+}
+
 static int tc9564_dwmac_vf_irq_init(struct pci_dev *pdev,
 				    struct plat_stmmacenet_data *plat,
 				    struct stmmac_resources *res)
@@ -1223,6 +1265,11 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 
 	INIT_WORK(&hw->pf_work, tc9564_dwmac_vf_pf_work);
 
+	ret = tc9564_dwmac_vf_link_pf(pdev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to link to the PF eMAC\n");
+
 	plat = tc9564_dwmac_vf_plat_alloc(pdev, hw);
 	if (!plat)
 		return -ENOMEM;
@@ -1286,6 +1333,8 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	/* The PF driver must be bound before reading the eMAC registers in
 	 * stmmac_dvr_probe(), since the eMAC and the mbox SRAM are clocked by
 	 * the PF. Otherwise the request times out and the probe is deferred.
+	 * On the host this is guaranteed by tc9564_dwmac_vf_link_pf(), but
+	 * not if the VF is assigned to a guest.
 	 */
 	ret = tc9564_dwmac_vf_ping(hw);
 	if (ret) {
