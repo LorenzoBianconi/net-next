@@ -8,6 +8,7 @@
  * Copyright (C) 2025 Toshiba Electronic Devices & Storage Corporation
  */
 
+#include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
@@ -118,6 +119,9 @@ static const char * const tc9564_reset_names[] = {
  * @res:		Structure passed to stmmac_dvr_probe()
  * @mbox_irq:		PF <-> VF mailbox interrupt
  * @mbox_lock:		Serialize the mailbox requests sent by the PF
+ * @ind_acc_lock:	Serialize the indirect accesses to the XDCS table and
+ *			the DA-based routing configuration, programmed both
+ *			by tc9564_set_filter() and on VF requests
  * @vf_active:		Registered VFs, to notify before stopping the eMAC
  *			(bit n = VF n), and TC9564_VF_ACTIVE_RUNNING set while
  *			the shared eMAC is running and the VFs can register
@@ -147,6 +151,8 @@ struct tc9564_data {
 	/* Serialize the mailbox requests sent by the PF */
 	struct mutex mbox_lock;
 	unsigned long vf_active;
+	/* Serialize the XDCS table indirect accesses */
+	spinlock_t ind_acc_lock;
 
 	/* This field is data passed to stmmac_dvr_probe() */
 	struct stmmac_resources res;
@@ -339,6 +345,60 @@ static void tc9564_desc_set_addr(struct dma_desc *p, dma_addr_t addr)
 	p->des1 = cpu_to_le32(upper_32_bits(translated));
 }
 
+/* eMAC registers used for DA-based queue -> DMA channel routing */
+#define TC9564_EXT_REG			0x140
+#define TC9564_EXT_DDS			BIT(7)
+#define TC9564_MTL_RXQ_DMA_MAP0		0x1030
+#define TC9564_MTL_Q0DDMACH		BIT(7)
+#define TC9564_INDR_ACC_CTRL		0x700
+#define TC9564_INDR_ACC_DATA		0x704
+#define TC9564_INDR_ACC_RSVD		BIT(31)
+#define TC9564_INDR_ACC_MSEL		GENMASK(19, 16)
+#define TC9564_INDR_ACC_AOFF		GENMASK(15, 8)
+#define TC9564_INDR_ACC_MASK		(TC9564_INDR_ACC_RSVD | \
+					 TC9564_INDR_ACC_MSEL | \
+					 TC9564_INDR_ACC_AOFF | \
+					 TC9564_INDR_ACC_COM |  \
+					 TC9564_INDR_ACC_AUTO)
+#define TC9564_INDR_ACC_AUTO		BIT(5)
+#define TC9564_INDR_ACC_COM		BIT(1)
+#define TC9564_INDR_ACC_OB		BIT(0)
+
+static int tc9564_ind_acc_write(void __iomem *ioaddr, u32 offset, u32 val)
+{
+	u32 ctrl;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(ioaddr + TC9564_INDR_ACC_CTRL, ctrl,
+					!(ctrl & TC9564_INDR_ACC_OB),
+					1, 10 * USEC_PER_MSEC);
+	if (ret)
+		return ret;
+
+	writel(val, ioaddr + TC9564_INDR_ACC_DATA);
+
+	ctrl = readl(ioaddr + TC9564_INDR_ACC_CTRL);
+	ctrl &= ~TC9564_INDR_ACC_MASK;
+	ctrl |= FIELD_PREP(TC9564_INDR_ACC_AOFF, offset);
+	writel(ctrl, ioaddr + TC9564_INDR_ACC_CTRL);
+	writel(ctrl | TC9564_INDR_ACC_OB, ioaddr + TC9564_INDR_ACC_CTRL);
+
+	return readl_poll_timeout_atomic(ioaddr + TC9564_INDR_ACC_CTRL, ctrl,
+					 !(ctrl & TC9564_INDR_ACC_OB),
+					 1, 10 * USEC_PER_MSEC);
+}
+
+static void tc9564_enable_da_map(void __iomem *ioaddr)
+{
+	u32 val;
+
+	val = readl(ioaddr + TC9564_EXT_REG) | TC9564_EXT_DDS;
+	writel(val, ioaddr + TC9564_EXT_REG);
+
+	val = readl(ioaddr + TC9564_MTL_RXQ_DMA_MAP0) | TC9564_MTL_Q0DDMACH;
+	writel(val, ioaddr + TC9564_MTL_RXQ_DMA_MAP0);
+}
+
 /* Override method for dwxgmac210_desc_ops->set_sec_addr */
 static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
 				     bool is_valid)
@@ -357,9 +417,12 @@ static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev
 	static const u8 baddr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 	struct stmmac_priv *priv = netdev_priv(dev);
 	u32 max_chan, chan = priv->plat->rx_queues_cfg[0].chan;
+	struct tc9564_data *td = priv->plat->bsp_priv;
 	void __iomem *ioaddr = hw->pcsr;
 	u32 bmask = BIT(0);
 	int i, ret;
+
+	guard(spinlock_bh)(&td->ind_acc_lock);
 
 	tc9564_enable_da_map(ioaddr);
 
@@ -568,6 +631,26 @@ static int tc9564_dwmac_mbox_write_ack(struct tc9564_data *td,
 				 TC9564_MBOX_MSG_LEN(sizeof(msg->ack)));
 }
 
+static u32 tc9564_dwmac_vf_chan(struct tc9564_data *td,
+				enum tc9564_mbox_msg_type src)
+{
+	return max(td->plat->tx_queues_to_use, td->plat->rx_queues_to_use) +
+	       src - TC9564_MBOX_MSG_VF0;
+}
+
+static int tc9564_dwmac_set_vf_filter(struct tc9564_data *td,
+				      struct stmmac_priv *priv, const u8 *addr,
+				      enum tc9564_mbox_msg_type src)
+{
+	guard(spinlock_bh)(&td->ind_acc_lock);
+
+	tc9564_enable_da_map(priv->ioaddr);
+	stmmac_set_umac_addr(priv, priv->hw, addr, src);
+
+	return tc9564_ind_acc_write(priv->ioaddr, src,
+				    BIT(tc9564_dwmac_vf_chan(td, src)));
+}
+
 static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 				  enum tc9564_mbox_msg_type src)
 {
@@ -599,8 +682,14 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 			break;
 		}
 
+		/* The VF channel is assigned on TC9564_MBOX_OP_VF_REGISTER */
+		if (!test_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active)) {
+			err = -ENETDOWN;
+			break;
+		}
+
 		ether_addr_copy(addr, msg.data.p);
-		stmmac_set_umac_addr(priv, priv->hw, addr, src);
+		err = tc9564_dwmac_set_vf_filter(td, priv, addr, src);
 		break;
 	}
 	case TC9564_MBOX_OP_PING:
@@ -629,13 +718,7 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		if (err)
 			break;
 
-		/* The VFs use the DMA channels following the PF ones (see
-		 * tc9564_dwmac_probe()), so the VF DMA channel changes with
-		 * the PF queue number.
-		 */
-		msg.ack.p[0] = max(td->plat->tx_queues_to_use,
-				   td->plat->rx_queues_to_use);
-		msg.ack.p[0] += src - TC9564_MBOX_MSG_VF0;
+		msg.ack.p[0] = tc9564_dwmac_vf_chan(td, src);
 		msg.ack.tlv.len = TC9564_MBOX_OP_VF_REGISTER_LEN;
 		break;
 	}
@@ -1175,6 +1258,8 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &td->mbox_lock);
 	if (ret)
 		return ret;
+
+	spin_lock_init(&td->ind_acc_lock);
 
 	regmap = syscon_regmap_lookup_by_phandle(np, "toshiba,br-syscon");
 	if (IS_ERR(regmap))

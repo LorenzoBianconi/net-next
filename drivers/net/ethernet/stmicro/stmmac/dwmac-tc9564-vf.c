@@ -726,16 +726,11 @@ static int tc9564_dwmac_vf_hw_setup(struct stmmac_priv *priv)
 	netif_set_real_num_rx_queues(dev, priv->plat->rx_queues_to_use);
 	netif_set_real_num_tx_queues(dev, priv->plat->tx_queues_to_use);
 
-	/* Install the VF filter once its DMA channel is running */
+	/* Install the VF filter once its DMA channel is running. The PF
+	 * programs both the MAC address and the XDCS slot routing it to the
+	 * VF DMA channel, since the indirect access registers are shared.
+	 */
 	ret = tc9564_dwmac_vf_set_macaddr(hw, dev->dev_addr);
-	if (ret)
-		return ret;
-
-	tc9564_enable_da_map(priv->ioaddr);
-
-	ret = tc9564_ind_acc_write(priv->ioaddr,
-				   TC9564_MBOX_MSG_VF0 + hw->id - 1,
-				   BIT(hw->chan));
 	if (ret)
 		return ret;
 
