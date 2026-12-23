@@ -42,6 +42,17 @@
 #define TC9564_RX_FIFO_SIZE		(46 * SZ_1K)
 #define TC9564_TX_FIFO_SIZE		(46 * SZ_1K)
 
+/* The broadcast and multicast frames are duplicated to multiple DMA
+ * channels only if routed to the highest MTL RX queue.
+ */
+#define TC9564_MCBC_RXQ			7
+#define TC9564_MCBC_RXQ_SIZE		SZ_4K
+/* Minimum FIFO size of the MTL RX queues not used by the PF */
+#define TC9564_RXQ_MIN_SIZE		256
+#define TC9564_MCBC_RXQ_RSVD		(TC9564_MCBC_RXQ_SIZE + \
+					 (TC9564_MCBC_RXQ - 1) * \
+					 TC9564_RXQ_MIN_SIZE)
+
 #define TC9564_NUM_VFS			(TC9564_MBOX_MSG_VF2 - \
 					 TC9564_MBOX_MSG_VF0 + 1)
 /* tc9564_data vf_active bit set while the shared eMAC is running */
@@ -351,6 +362,7 @@ static void tc9564_desc_set_addr(struct dma_desc *p, dma_addr_t addr)
 #define TC9564_EXT_DDS			BIT(7)
 #define TC9564_MTL_RXQ_DMA_MAP0		0x1030
 #define TC9564_MTL_Q0DDMACH		BIT(7)
+#define TC9564_RXQ_OMCBCQ		BIT(20)
 #define TC9564_INDR_ACC_CTRL		0x700
 #define TC9564_INDR_ACC_DATA		0x704
 #define TC9564_INDR_ACC_RSVD		BIT(31)
@@ -461,6 +473,38 @@ static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev
 	}
 
 	tc9564_set_bc_filter(priv);
+}
+
+static void tc9564_core_init(struct mac_device_info *hw, struct net_device *dev)
+{
+	void __iomem *ioaddr = hw->pcsr;
+	u32 val;
+
+	dwxgmac210_ops.core_init(hw, dev);
+
+	val = readl(ioaddr + XGMAC_MTL_RXQ_OPMODE(TC9564_MCBC_RXQ));
+	val &= ~XGMAC_RQS;
+	val |= FIELD_PREP(XGMAC_RQS,
+			  TC9564_MCBC_RXQ_SIZE / TC9564_RXQ_MIN_SIZE - 1);
+	val |= XGMAC_RSF;
+	writel(val, ioaddr + XGMAC_MTL_RXQ_OPMODE(TC9564_MCBC_RXQ));
+
+	val = readl(ioaddr + XGMAC_RXQ_CTRL0);
+	val &= ~XGMAC_RXQEN(TC9564_MCBC_RXQ);
+	val |= 0x2 << XGMAC_RXQEN_SHIFT(TC9564_MCBC_RXQ);
+	writel(val, ioaddr + XGMAC_RXQ_CTRL0);
+
+	/* DA based DMA channel selection, default to the PF channel 0 */
+	val = readl(ioaddr + XGMAC_MTL_RXQ_DMA_MAP1);
+	val &= ~XGMAC_QxMDMACH(TC9564_MCBC_RXQ - 4);
+	val |= XGMAC_QDDMACH << XGMAC_QxMDMACH_SHIFT(TC9564_MCBC_RXQ - 4);
+	writel(val, ioaddr + XGMAC_MTL_RXQ_DMA_MAP1);
+
+	val = readl(ioaddr + XGMAC_RXQ_CTRL1);
+	val &= ~XGMAC_MCBCQ;
+	val |= FIELD_PREP(XGMAC_MCBCQ, TC9564_MCBC_RXQ);
+	val |= XGMAC_MCBCQEN | TC9564_RXQ_OMCBCQ;
+	writel(val, ioaddr + XGMAC_RXQ_CTRL1);
 }
 
 static int tc9564_pcs_init(struct stmmac_priv *priv)
@@ -783,7 +827,7 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		}
 
 		/* The VF releases its DMA channel before stopping it: stop
-		 * routing the VF frames, they would block the MTL RX queue 0.
+		 * routing the VF frames, they would block the MTL RX queues.
 		 */
 		if (test_and_clear_bit(src - TC9564_MBOX_MSG_VF0,
 				       &td->vf_active))
@@ -1115,6 +1159,7 @@ static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
 		return ret;
 
 	td->mac = dwxgmac210_ops;
+	td->mac.core_init = tc9564_core_init;
 	td->mac.set_filter = tc9564_set_filter;
 	mac->mac = &td->mac;
 
@@ -1217,6 +1262,11 @@ static int tc9564_probe_config_dt(struct tc9564_data *td)
 	    plat->tx_fifo_size > TC9564_TX_FIFO_SIZE)
 		return dev_err_probe(dev, -EINVAL, "fifo size too big (%u/%u)\n",
 				     plat->rx_fifo_size, plat->tx_fifo_size);
+	if (plat->rx_fifo_size <= TC9564_MCBC_RXQ_RSVD)
+		return dev_err_probe(dev, -EINVAL, "rx fifo size too small (%u)\n",
+				     plat->rx_fifo_size);
+	/* Leave room for the broadcast/multicast MTL RX queue */
+	plat->rx_fifo_size -= TC9564_MCBC_RXQ_RSVD;
 
 	/*
 	 * toshiba,tc9564-xgmac is *not* compatible with snps,dwxgmac because

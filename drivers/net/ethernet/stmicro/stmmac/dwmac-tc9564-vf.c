@@ -473,11 +473,12 @@ static void tc9564_dwmac_vf_init_tx_chan(struct stmmac_priv *priv,
 }
 
 /* The PF routes the VF frames to the VF DMA channel from MTL RX queue 0,
- * according to the destination address (see tc9564_enable_da_map()), and
- * the MTL RX queue matching the VF DMA channel is not enabled. The VF RX
- * traffic then relies on the PF MTL RX queue 0 configuration (FIFO size,
- * store and forward, flow control), shared with the PF and the other VFs:
- * do not program the MTL RX queue.
+ * or from the broadcast/multicast MTL RX queue 7, according to the
+ * destination address (see tc9564_enable_da_map()), and the MTL RX queue
+ * matching the VF DMA channel is not enabled. The VF RX traffic then relies
+ * on the PF MTL RX queue configuration (FIFO size, store and forward, flow
+ * control), shared with the PF and the other VFs: do not program the MTL RX
+ * queue.
  */
 static void c9564_dwmac_vf_dma_rx_mode(struct stmmac_priv *priv,
 				       void __iomem *ioaddr, int mode,
