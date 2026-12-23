@@ -58,6 +58,22 @@ struct tc9564_mbox_msg {
 #define TC9564_MBOX_OP_VF_REGISTER_LEN		1
 #define TC9564_MBOX_OP_GET_MTU_LEN		2
 #define TC9564_MBOX_OP_MC_ADDR_LEN		ETH_ALEN
+#define TC9564_MBOX_OP_PHY_LINK_LEN		12
+
+/* TC9564_MBOX_OP_PHY_LINK payload offsets, from the PF ethtool link settings */
+#define TC9564_MBOX_PHY_LINK_SPEED		0	/* le32 */
+#define TC9564_MBOX_PHY_LINK_DUPLEX		4
+#define TC9564_MBOX_PHY_LINK_AUTONEG		5
+#define TC9564_MBOX_PHY_LINK_PORT		6
+#define TC9564_MBOX_PHY_LINK_FLAGS		7
+#define  TC9564_MBOX_PHY_LINK_F_UP		BIT(0)
+#define  TC9564_MBOX_PHY_LINK_F_PAUSE_AN	BIT(1)
+#define  TC9564_MBOX_PHY_LINK_F_RX_PAUSE	BIT(2)
+#define  TC9564_MBOX_PHY_LINK_F_TX_PAUSE	BIT(3)
+#define TC9564_MBOX_PHY_LINK_MDIX		8
+#define TC9564_MBOX_PHY_LINK_MDIX_CTRL		9
+#define TC9564_MBOX_PHY_LINK_MS_CFG		10
+#define TC9564_MBOX_PHY_LINK_MS_STATE		11
 
 enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_ADD_MAC_ADDR		= 0x01,
@@ -72,46 +88,48 @@ enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_VF_ADD_VLAN		= 0x10,
 	TC9564_MBOX_OP_VF_DELETE_VLAN		= 0x11,
 	TC9564_MBOX_OP_SET_DMA_TX_MODE		= 0x12,
-	TC9564_MBOX_OP_VF_GET_LINK_STATUS	= 0x13,
-	TC9564_MBOX_OP_PHY_LINK			= 0x14,
-	TC9564_MBOX_OP_SETUP_CBS		= 0x15,
-	TC9564_MBOX_OP_RX_CRC			= 0x16,
-	TC9564_MBOX_OP_RX_CSUM			= 0x17,
-	TC9564_MBOX_OP_DRV_CAP			= 0x18,
-	TC9564_MBOX_OP_VF_GET_MII_PHY		= 0x23,
-	TC9564_MBOX_OPGET_PAUSE_PARAM_2		= 0x24,
-	TC9564_MBOX_OP_GET_UMAC_ADDR		= 0x25,
-	TC9564_MBOX_OPRESET			= 0x26,
-	TC9564_MBOX_OP_DMA_CH_TLPTR		= 0x29,
-	TC9564_MBOX_OP_SETUP_ETF		= 0x30,
-	TC9564_MBOX_OP_FLR			= 0x33,
-	TC9564_MBOX_OP_DMA_ERR			= 0x34,
+	/* PF -> VF: the PF link state, see TC9564_MBOX_PHY_LINK_*. Sent to the
+	 * registered VFs on the PF link changes and once the VF is registered.
+	 */
+	TC9564_MBOX_OP_PHY_LINK			= 0x13,
+	TC9564_MBOX_OP_SETUP_CBS		= 0x14,
+	TC9564_MBOX_OP_RX_CRC			= 0x15,
+	TC9564_MBOX_OP_RX_CSUM			= 0x16,
+	TC9564_MBOX_OP_DRV_CAP			= 0x17,
+	TC9564_MBOX_OP_VF_GET_MII_PHY		= 0x22,
+	TC9564_MBOX_OPGET_PAUSE_PARAM_2		= 0x23,
+	TC9564_MBOX_OP_GET_UMAC_ADDR		= 0x24,
+	TC9564_MBOX_OPRESET			= 0x25,
+	TC9564_MBOX_OP_DMA_CH_TLPTR		= 0x28,
+	TC9564_MBOX_OP_SETUP_ETF		= 0x2f,
+	TC9564_MBOX_OP_FLR			= 0x32,
+	TC9564_MBOX_OP_DMA_ERR			= 0x33,
 	/* PF -> VF: the PF is going to stop or reset the shared eMAC. Sent
 	 * only to the registered VFs, that are unregistered by the PF. The VF
 	 * stops its DMA channel and any eMAC/SRAM access, then acks. It waits
 	 * for TC9564_MBOX_OP_PF_READY to register again.
 	 */
-	TC9564_MBOX_OP_PF_DOWN			= 0x36,
+	TC9564_MBOX_OP_PF_DOWN			= 0x35,
 	/* PF -> VF: the shared eMAC has been (re)initialized by the PF */
-	TC9564_MBOX_OP_PF_READY			= 0x37,
+	TC9564_MBOX_OP_PF_READY			= 0x36,
 	/* VF -> PF: the VF DMA channel is stopped, do not notify it anymore */
-	TC9564_MBOX_OP_VF_RELEASE		= 0x38,
+	TC9564_MBOX_OP_VF_RELEASE		= 0x37,
 	/* VF -> PF: the VF is going to start its DMA channel. The PF rejects
 	 * the request if the shared eMAC is not running, otherwise it replies
 	 * with the VF DMA channel and notifies the VF with
 	 * TC9564_MBOX_OP_PF_DOWN before stopping or resetting the eMAC.
 	 */
-	TC9564_MBOX_OP_VF_REGISTER		= 0x39,
+	TC9564_MBOX_OP_VF_REGISTER		= 0x38,
 	/* VF -> PF: check the PF driver is bound, no side effect */
-	TC9564_MBOX_OP_PING			= 0x3a,
+	TC9564_MBOX_OP_PING			= 0x39,
 	/* VF -> PF: get the PF MTU (le16), the VF must be registered */
-	TC9564_MBOX_OP_GET_MTU			= 0x3b,
+	TC9564_MBOX_OP_GET_MTU			= 0x3a,
 	/* VF -> PF: add a multicast address to the VF filter, the VF must be
 	 * registered. The PF drops the VF multicast filter when the VF is
 	 * unregistered or sends TC9564_MBOX_OP_FLUSH_MC.
 	 */
-	TC9564_MBOX_OP_ADD_MC_ADDR		= 0x3c,
-	TC9564_MBOX_OP_FLUSH_MC			= 0x3d,
+	TC9564_MBOX_OP_ADD_MC_ADDR		= 0x3b,
+	TC9564_MBOX_OP_FLUSH_MC			= 0x3c,
 	TC9564_MBOX_OP_ACK_MSG			= 0xff,
 };
 
@@ -152,7 +170,5 @@ enum {
 	TC9564_MBOX_REPLY_ACK = 1,
 	TC9564_MBOX_REPLY_NACK,
 };
-
-#define TC9564_MBOX_MSG_PHY_LINK_SIZE	12
 
 #endif /* __DWMAC_TC9564_MBOX_H__ */

@@ -58,6 +58,11 @@
 /* tc9564_data vf_active bit set while the shared eMAC is running */
 #define TC9564_VF_ACTIVE_RUNNING	TC9564_NUM_VFS
 
+/* tc9564_data events processed by tc9564_dwmac_work() */
+enum {
+	TC9564_PF_EVENT_LINK,	/* send the PF link state to the VFs */
+};
+
 /* Fields and values for the EMACTL registers */
 #define EMAC_SP_SEL_MASK		GENMASK(3, 0)
 #define SP_SEL_2500BASEX		4
@@ -137,6 +142,11 @@ static const char * const tc9564_reset_names[] = {
  * @vf_active:		Registered VFs, to notify before stopping the eMAC
  *			(bit n = VF n), and TC9564_VF_ACTIVE_RUNNING set while
  *			the shared eMAC is running and the VFs can register
+ * @work:		Process the deferred @events
+ * @events:		Pending TC9564_PF_EVENT_* bits
+ * @link_pending:	VFs to notify about the PF link state (bit n = VF n)
+ * @netdev_nb:		PF netdev notifier, to track the PF link changes
+ * @netdev_nn:		PF netdev notifier netns tracking
  * @desc:		DMA descriptor data used by mac_device_info
  * @dma:		DMA operations data used by mac_device_info
  * @ndev_ops:		netdev operations wrapping stmmac_netdev_ops
@@ -165,6 +175,12 @@ struct tc9564_data {
 	unsigned long vf_active;
 	/* Serialize the XDCS table indirect accesses */
 	spinlock_t ind_acc_lock;
+
+	struct work_struct work;
+	unsigned long events;
+	unsigned long link_pending;
+	struct notifier_block netdev_nb;
+	struct netdev_net_notifier netdev_nn;
 
 	/* This field is data passed to stmmac_dvr_probe() */
 	struct stmmac_resources res;
@@ -886,6 +902,19 @@ static void tc9564_dwmac_clear_vf_filter(struct tc9564_data *td,
 	tc9564_set_bc_filter(priv);
 }
 
+static void tc9564_dwmac_notify_vfs_link(struct tc9564_data *td,
+					 unsigned long vfs)
+{
+	int i;
+
+	for_each_set_bit(i, &vfs, TC9564_NUM_VFS)
+		set_bit(i, &td->link_pending);
+	/* Order the VF bits before the event, see tc9564_dwmac_work() */
+	smp_mb__before_atomic();
+	set_bit(TC9564_PF_EVENT_LINK, &td->events);
+	schedule_work(&td->work);
+}
+
 static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 				  enum tc9564_mbox_msg_type src)
 {
@@ -904,8 +933,6 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 
 	memset(&msg.ack, 0, sizeof(msg.ack));
 	switch (msg.data.tlv.type) {
-	case TC9564_MBOX_OP_VF_GET_LINK_STATUS:
-		break;
 	case TC9564_MBOX_OP_ADD_MAC_ADDR: {
 		struct net_device *ndev = dev_get_drvdata(td->dev);
 		struct stmmac_priv *priv = netdev_priv(ndev);
@@ -978,6 +1005,8 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 
 		msg.ack.p[0] = tc9564_dwmac_vf_chan(td, src);
 		msg.ack.tlv.len = TC9564_MBOX_OP_VF_REGISTER_LEN;
+		/* The VF gets the PF link state once registered */
+		tc9564_dwmac_notify_vfs_link(td, BIT(src - TC9564_MBOX_MSG_VF0));
 		break;
 	}
 	case TC9564_MBOX_OP_GET_MTU: {
@@ -1307,6 +1336,21 @@ static int tc9564_dwmac_set_channels(struct net_device *dev,
 	return ret;
 }
 
+static int tc9564_dwmac_set_pauseparam(struct net_device *dev,
+				       struct ethtool_pauseparam *pause)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_data *td = priv->plat->bsp_priv;
+	int ret;
+
+	ret = td->stmmac_ethtool_ops->set_pauseparam(dev, pause);
+	/* A pause change does not always bounce the PF link */
+	if (!ret)
+		tc9564_dwmac_notify_vfs_link(td, GENMASK(TC9564_NUM_VFS - 1, 0));
+
+	return ret;
+}
+
 /*
  * Use mac_setup to apply the override methods above.
  *
@@ -1356,6 +1400,7 @@ static int tc9564_mac_setup(void *apriv, struct mac_device_info *mac)
 	td->ethtool_ops = *td->stmmac_ethtool_ops;
 	td->ethtool_ops.set_ringparam = tc9564_dwmac_set_ringparam;
 	td->ethtool_ops.set_channels = tc9564_dwmac_set_channels;
+	td->ethtool_ops.set_pauseparam = tc9564_dwmac_set_pauseparam;
 	priv->dev->ethtool_ops = &td->ethtool_ops;
 
 	return 0;
@@ -1398,20 +1443,90 @@ static irqreturn_t tc9564_dwmac_mbox_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int tc9564_dwmac_vf_phy_link(struct tc9564_data *td,
-				    enum tc9564_mbox_msg_type src)
+static void tc9564_dwmac_send_vfs_link(struct tc9564_data *td)
 {
-	struct tc9564_mbox_msg msg = {
-		.data = {
-			.tlv = {
-				.type = TC9564_MBOX_OP_PHY_LINK,
-				.len = TC9564_MBOX_MSG_PHY_LINK_SIZE,
-			},
-		},
-	};
+	struct net_device *ndev = dev_get_drvdata(td->dev);
+	struct ethtool_pauseparam pause = {};
+	struct ethtool_link_ksettings ks;
+	u8 p[TC9564_MBOX_OP_PHY_LINK_LEN];
+	unsigned long pending;
+	int i, ret;
+	bool link;
 
-	return tc9564_dwmac_mbox_send_wait_msg(td, &msg, src,
-					       100 * USEC_PER_MSEC);
+	rtnl_lock();
+
+	pending = xchg(&td->link_pending, 0);
+	ret = __ethtool_get_link_ksettings(ndev, &ks);
+	ndev->ethtool_ops->get_pauseparam(ndev, &pause);
+	link = netif_carrier_ok(ndev);
+
+	rtnl_unlock();
+
+	if (ret) {
+		dev_warn(td->dev, "failed to get the link settings: %d\n", ret);
+		return;
+	}
+
+	put_unaligned_le32(ks.base.speed, &p[TC9564_MBOX_PHY_LINK_SPEED]);
+	p[TC9564_MBOX_PHY_LINK_DUPLEX] = ks.base.duplex;
+	p[TC9564_MBOX_PHY_LINK_AUTONEG] = ks.base.autoneg;
+	p[TC9564_MBOX_PHY_LINK_PORT] = ks.base.port;
+	p[TC9564_MBOX_PHY_LINK_FLAGS] =
+		(link ? TC9564_MBOX_PHY_LINK_F_UP : 0) |
+		(pause.autoneg ? TC9564_MBOX_PHY_LINK_F_PAUSE_AN : 0) |
+		(pause.rx_pause ? TC9564_MBOX_PHY_LINK_F_RX_PAUSE : 0) |
+		(pause.tx_pause ? TC9564_MBOX_PHY_LINK_F_TX_PAUSE : 0);
+	p[TC9564_MBOX_PHY_LINK_MDIX] = ks.base.eth_tp_mdix;
+	p[TC9564_MBOX_PHY_LINK_MDIX_CTRL] = ks.base.eth_tp_mdix_ctrl;
+	p[TC9564_MBOX_PHY_LINK_MS_CFG] = ks.base.master_slave_cfg;
+	p[TC9564_MBOX_PHY_LINK_MS_STATE] = ks.base.master_slave_state;
+
+	for_each_set_bit(i, &pending, TC9564_NUM_VFS) {
+		struct tc9564_mbox_msg msg = {
+			.data = {
+				.tlv = {
+					.type = TC9564_MBOX_OP_PHY_LINK,
+					.len = TC9564_MBOX_OP_PHY_LINK_LEN,
+				},
+			},
+		};
+
+		/* An unregistered VF gets the link state on registration */
+		if (!test_bit(i, &td->vf_active))
+			continue;
+
+		memcpy(msg.data.p, p, sizeof(p));
+		ret = tc9564_dwmac_mbox_send_wait_msg(td, &msg,
+						      TC9564_MBOX_MSG_VF0 + i,
+						      100 * USEC_PER_MSEC);
+		if (ret)
+			dev_dbg(td->dev, "failed to send the link to VF%d: %d\n",
+				i, ret);
+	}
+}
+
+static void tc9564_dwmac_work(struct work_struct *work)
+{
+	struct tc9564_data *td = container_of(work, struct tc9564_data, work);
+	unsigned long events = xchg(&td->events, 0);
+
+	if (events & BIT(TC9564_PF_EVENT_LINK))
+		tc9564_dwmac_send_vfs_link(td);
+}
+
+/* NETDEV_CHANGE is sent by the link watch on the PF carrier changes */
+static int tc9564_dwmac_netdev_event(struct notifier_block *nb,
+				     unsigned long event, void *ptr)
+{
+	struct tc9564_data *td = container_of(nb, struct tc9564_data,
+					      netdev_nb);
+	struct net_device *ndev = netdev_notifier_info_to_dev(ptr);
+
+	if (event == NETDEV_CHANGE && ndev == dev_get_drvdata(td->dev))
+		tc9564_dwmac_notify_vfs_link(td,
+					     GENMASK(TC9564_NUM_VFS - 1, 0));
+
+	return NOTIFY_DONE;
 }
 
 static int tc9564_probe_config_dt(struct tc9564_data *td)
@@ -1551,6 +1666,7 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		return ret;
 
 	spin_lock_init(&td->ind_acc_lock);
+	INIT_WORK(&td->work, tc9564_dwmac_work);
 
 	regmap = syscon_regmap_lookup_by_phandle(np, "toshiba,br-syscon");
 	if (IS_ERR(regmap))
@@ -1625,18 +1741,31 @@ static int tc9564_dwmac_probe(struct platform_device *pdev)
 		goto err_disable_mac;
 	}
 
+	td->netdev_nb.notifier_call = tc9564_dwmac_netdev_event;
+	ret = register_netdevice_notifier_dev_net(dev_get_drvdata(dev),
+						  &td->netdev_nb,
+						  &td->netdev_nn);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to register netdev notifier\n");
+		goto err_dvr_remove;
+	}
+
 	if (td->mbox_irq > 0) {
 		ret = request_threaded_irq(td->mbox_irq, NULL,
 					   tc9564_dwmac_mbox_irq_thread,
 					   IRQF_ONESHOT, dev_name(dev), td);
 		if (ret) {
 			dev_err_probe(dev, ret, "failed to request mbox irq\n");
-			goto err_dvr_remove;
+			goto err_unregister_notifier;
 		}
 	}
 
 	return 0;
 
+err_unregister_notifier:
+	unregister_netdevice_notifier_dev_net(dev_get_drvdata(dev),
+					      &td->netdev_nb, &td->netdev_nn);
+	cancel_work_sync(&td->work);
 err_dvr_remove:
 	stmmac_dvr_remove(dev);
 err_disable_mac:
@@ -1656,6 +1785,9 @@ static void tc9564_dwmac_remove(struct platform_device *pdev)
 	tc9564_dwmac_notify_vfs_down(td);
 	if (td->mbox_irq > 0)
 		free_irq(td->mbox_irq, td);
+	unregister_netdevice_notifier_dev_net(ndev, &td->netdev_nb,
+					      &td->netdev_nn);
+	cancel_work_sync(&td->work);
 	stmmac_dvr_remove(dev);
 	tc9564_mac_disable(td);
 }
