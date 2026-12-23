@@ -401,6 +401,34 @@ static int tc9564_ind_acc_write(void __iomem *ioaddr, u32 offset, u32 val)
 					 1, 10 * USEC_PER_MSEC);
 }
 
+static int tc9564_ind_acc_read(void __iomem *ioaddr, u32 offset, u32 *val)
+{
+	u32 ctrl;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(ioaddr + TC9564_INDR_ACC_CTRL, ctrl,
+					!(ctrl & TC9564_INDR_ACC_OB),
+					1, 10 * USEC_PER_MSEC);
+	if (ret)
+		return ret;
+
+	ctrl = readl(ioaddr + TC9564_INDR_ACC_CTRL);
+	ctrl &= ~TC9564_INDR_ACC_MASK;
+	ctrl |= FIELD_PREP(TC9564_INDR_ACC_AOFF, offset) | TC9564_INDR_ACC_COM;
+	writel(ctrl, ioaddr + TC9564_INDR_ACC_CTRL);
+	writel(ctrl | TC9564_INDR_ACC_OB, ioaddr + TC9564_INDR_ACC_CTRL);
+
+	ret = readl_poll_timeout_atomic(ioaddr + TC9564_INDR_ACC_CTRL, ctrl,
+					!(ctrl & TC9564_INDR_ACC_OB),
+					1, 10 * USEC_PER_MSEC);
+	if (ret)
+		return ret;
+
+	*val = readl(ioaddr + TC9564_INDR_ACC_DATA);
+
+	return 0;
+}
+
 static void tc9564_enable_da_map(void __iomem *ioaddr)
 {
 	u32 val;
@@ -423,6 +451,7 @@ static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
 }
 
 #define TC9564_BC_ADDR_SLOT		6
+#define TC9564_MC_ADDR_SLOT		(TC9564_BC_ADDR_SLOT + 1)
 static void tc9564_set_bc_filter(struct stmmac_priv *priv)
 {
 	static const u8 baddr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
@@ -715,17 +744,145 @@ static int tc9564_dwmac_set_vf_filter(struct tc9564_data *td,
 	return 0;
 }
 
+static void tc9564_disable_addr_slot(void __iomem *ioaddr, int slot)
+{
+	/* The address is latched in the RX clock domain on the low register
+	 * write
+	 */
+	writel(0, ioaddr + XGMAC_ADDRx_HIGH(slot));
+	writel(0, ioaddr + XGMAC_ADDRx_LOW(slot));
+}
+
+static u32 tc9564_vfs_chan_mask(struct tc9564_data *td, unsigned long vfs)
+{
+	u32 mask = 0;
+	int i;
+
+	for_each_set_bit(i, &vfs, TC9564_NUM_VFS)
+		mask |= BIT(tc9564_dwmac_vf_chan(td, TC9564_MBOX_MSG_VF0 + i));
+
+	return mask;
+}
+
+static int tc9564_mc_slot_count(struct tc9564_data *td)
+{
+	return min_t(int, td->plat->unicast_filter_entries, XGMAC_ADDR_MAX);
+}
+
+static int tc9564_dwmac_add_vf_mc(struct tc9564_data *td,
+				  struct stmmac_priv *priv, const u8 *addr,
+				  enum tc9564_mbox_msg_type src)
+{
+	unsigned int vf = src - TC9564_MBOX_MSG_VF0;
+	void __iomem *ioaddr = priv->ioaddr;
+	int i, ret, slot = -1;
+	bool found = false;
+	u32 mask;
+
+	guard(spinlock_bh)(&td->ind_acc_lock);
+
+	/* Checked under the lock, see tc9564_dwmac_flush_vf_mc() */
+	if (!test_bit(vf, &td->vf_active))
+		return -ENETDOWN;
+
+	for (i = TC9564_MC_ADDR_SLOT; i < tc9564_mc_slot_count(td); i++) {
+		u8 cur[ETH_ALEN];
+
+		if (!(readl(ioaddr + XGMAC_ADDRx_HIGH(i)) & XGMAC_AE)) {
+			if (slot < 0)
+				slot = i;
+			continue;
+		}
+
+		stmmac_get_umac_addr(priv, priv->hw, cur, i);
+		if (ether_addr_equal(cur, addr)) {
+			slot = i;
+			found = true;
+			break;
+		}
+	}
+	if (slot < 0)
+		return -ENOSPC;
+
+	mask = tc9564_vfs_chan_mask(td, BIT(vf));
+	if (found) {
+		u32 cur_mask;
+
+		ret = tc9564_ind_acc_read(ioaddr, slot, &cur_mask);
+		if (ret)
+			return ret;
+
+		if ((cur_mask & mask) == mask)
+			return 0;
+
+		mask |= cur_mask;
+	} else {
+		/* The multicast frames are duplicated to the PF too */
+		mask |= BIT(td->plat->rx_queues_cfg[0].chan);
+	}
+
+	ret = tc9564_ind_acc_write(ioaddr, slot, mask);
+	if (ret)
+		return ret;
+
+	if (!found)
+		stmmac_set_umac_addr(priv, priv->hw, addr, slot);
+
+	return 0;
+}
+
+static void tc9564_dwmac_flush_vf_mc(struct tc9564_data *td,
+				     unsigned long vfs)
+{
+	u32 all_vfs = tc9564_vfs_chan_mask(td, GENMASK(TC9564_NUM_VFS - 1, 0));
+	u32 vf_mask = tc9564_vfs_chan_mask(td, vfs);
+	void __iomem *ioaddr = td->res.addr;
+	int i, ret;
+
+	if (!vf_mask)
+		return;
+
+	/* The registration is checked under the same lock on add */
+	guard(spinlock_bh)(&td->ind_acc_lock);
+
+	for (i = TC9564_MC_ADDR_SLOT; i < tc9564_mc_slot_count(td); i++) {
+		u32 mask;
+
+		if (!(readl(ioaddr + XGMAC_ADDRx_HIGH(i)) & XGMAC_AE))
+			continue;
+
+		ret = tc9564_ind_acc_read(ioaddr, i, &mask);
+		if (ret) {
+			dev_warn(td->dev, "failed to get multicast XDCS: %d\n",
+				 ret);
+			continue;
+		}
+
+		if (!(mask & vf_mask))
+			continue;
+
+		mask &= ~vf_mask;
+		if (!(mask & all_vfs)) {
+			tc9564_disable_addr_slot(ioaddr, i);
+			continue;
+		}
+
+		ret = tc9564_ind_acc_write(ioaddr, i, mask);
+		if (ret)
+			dev_warn(td->dev, "failed to set multicast XDCS: %d\n",
+				 ret);
+	}
+}
+
 static void tc9564_dwmac_clear_vf_filter(struct tc9564_data *td,
 					 struct stmmac_priv *priv,
 					 enum tc9564_mbox_msg_type src)
 {
+	tc9564_dwmac_flush_vf_mc(td, BIT(src - TC9564_MBOX_MSG_VF0));
+
 	guard(spinlock_bh)(&td->ind_acc_lock);
 
-	/* The address is latched in the RX clock domain on the low register
-	 * write
-	 */
-	writel(0, priv->ioaddr + XGMAC_ADDRx_HIGH(src));
-	writel(0, priv->ioaddr + XGMAC_ADDRx_LOW(src));
+	tc9564_disable_addr_slot(priv->ioaddr, src);
 	tc9564_set_bc_filter(priv);
 }
 
@@ -770,6 +927,29 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		err = tc9564_dwmac_set_vf_filter(td, priv, addr, src);
 		break;
 	}
+	case TC9564_MBOX_OP_ADD_MC_ADDR: {
+		struct net_device *ndev = dev_get_drvdata(td->dev);
+
+		if (msg.data.tlv.len != TC9564_MBOX_OP_MC_ADDR_LEN ||
+		    src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2 ||
+		    !is_multicast_ether_addr(msg.data.p) ||
+		    is_broadcast_ether_addr(msg.data.p)) {
+			err = -EINVAL;
+			break;
+		}
+
+		err = tc9564_dwmac_add_vf_mc(td, netdev_priv(ndev), msg.data.p,
+					     src);
+		break;
+	}
+	case TC9564_MBOX_OP_FLUSH_MC:
+		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2) {
+			err = -EINVAL;
+			break;
+		}
+
+		tc9564_dwmac_flush_vf_mc(td, BIT(src - TC9564_MBOX_MSG_VF0));
+		break;
 	case TC9564_MBOX_OP_PING:
 		/* The VF probe checks the PF driver is bound */
 		break;
@@ -920,6 +1100,7 @@ static void tc9564_dwmac_notify_vfs_down(struct tc9564_data *td)
 	 * TC9564_MBOX_OP_VF_REGISTER once they receive TC9564_MBOX_OP_PF_READY.
 	 */
 	vf_active = xchg(&td->vf_active, 0);
+	tc9564_dwmac_flush_vf_mc(td, vf_active & GENMASK(TC9564_NUM_VFS - 1, 0));
 
 	for_each_set_bit(i, &vf_active, TC9564_NUM_VFS) {
 		struct tc9564_mbox_msg msg = {

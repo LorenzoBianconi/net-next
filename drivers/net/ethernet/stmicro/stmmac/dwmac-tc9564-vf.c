@@ -41,12 +41,15 @@
 enum {
 	TC9564_VF_EVENT_PF_DOWN,
 	TC9564_VF_EVENT_PF_READY,
+	TC9564_VF_EVENT_SYNC_MC,
 };
 
 enum {
 	TC9564_VF_STATE_SUSPENDED,	/* the VF device is suspended */
 	TC9564_VF_STATE_UP,		/* the VF DMA channel is running */
 };
+
+#define TC9564_VF_MAX_MC	16
 
 struct tc9564_vf {
 	struct device *dev;
@@ -62,8 +65,8 @@ struct tc9564_vf {
 	/* Serialize the mailbox requests sent by the VF */
 	struct mutex mbox_lock;
 
-	struct work_struct pf_work;
-	unsigned long pf_events;
+	struct work_struct work;
+	unsigned long events;
 
 	/* Serialize the state updates with the VF datapath start/stop. The PF
 	 * sends TC9564_MBOX_OP_PF_DOWN holding RTNL (e.g. from ndo_open) and
@@ -191,16 +194,17 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	case TC9564_MBOX_OP_PHY_LINK:
 		break;
 	case TC9564_MBOX_OP_PF_DOWN:
-		/* Set PF_DOWN and drop a PF_READY not processed yet, that is
-		 * stale now, in a single atomic update.
+		/* Set PF_DOWN and drop the events not processed yet, that are
+		 * stale now, in a single atomic update. The multicast list is
+		 * synced again on the next registration.
 		 */
-		xchg(&hw->pf_events, BIT(TC9564_VF_EVENT_PF_DOWN));
-		schedule_work(&hw->pf_work);
-		/* pf_work acks once the VF is quiesced */
+		xchg(&hw->events, BIT(TC9564_VF_EVENT_PF_DOWN));
+		schedule_work(&hw->work);
+		/* The work acks once the VF is quiesced */
 		return 0;
 	case TC9564_MBOX_OP_PF_READY:
-		set_bit(TC9564_VF_EVENT_PF_READY, &hw->pf_events);
-		schedule_work(&hw->pf_work);
+		set_bit(TC9564_VF_EVENT_PF_READY, &hw->events);
+		schedule_work(&hw->work);
 		break;
 	case TC9564_MBOX_OP_ACK_MSG:
 		dev_dbg(hw->dev, "received ack\n");
@@ -311,6 +315,64 @@ static int tc9564_dwmac_vf_set_macaddr(struct tc9564_vf *hw, const u8 *addr)
 	ether_addr_copy(msg.data.p, addr);
 
 	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
+}
+
+static int tc9564_dwmac_vf_mc_msg(struct tc9564_vf *hw, u8 op, const u8 *addr)
+{
+	struct tc9564_mbox_msg msg = {
+		.data = {
+			.tlv = {
+				.type = op,
+			},
+		},
+	};
+
+	if (addr) {
+		msg.data.tlv.len = TC9564_MBOX_OP_MC_ADDR_LEN;
+		ether_addr_copy(msg.data.p, addr);
+	}
+
+	return tc9564_dwmac_vf_mbox_send_msg(hw, &msg, hw->pf_id + 1);
+}
+
+static void tc9564_dwmac_vf_sync_mc(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u8 addrs[TC9564_VF_MAX_MC][ETH_ALEN];
+	struct netdev_hw_addr *ha;
+	int i, count = 0, ret;
+
+	lockdep_assert_held(&hw->lock);
+
+	if (!test_bit(TC9564_VF_STATE_UP, &hw->state))
+		return;
+
+	netif_addr_lock_bh(dev);
+	netdev_for_each_mc_addr(ha, dev) {
+		if (count == TC9564_VF_MAX_MC) {
+			netdev_warn_once(dev,
+					 "only %d multicast addresses supported\n",
+					 TC9564_VF_MAX_MC);
+			break;
+		}
+		ether_addr_copy(addrs[count++], ha->addr);
+	}
+	netif_addr_unlock_bh(dev);
+
+	ret = tc9564_dwmac_vf_mc_msg(hw, TC9564_MBOX_OP_FLUSH_MC, NULL);
+	if (ret) {
+		netdev_warn(dev, "failed to flush multicast filter: %d\n", ret);
+		return;
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = tc9564_dwmac_vf_mc_msg(hw, TC9564_MBOX_OP_ADD_MC_ADDR,
+					     addrs[i]);
+		if (ret)
+			netdev_warn(dev, "failed to add multicast %pM: %d\n",
+				    addrs[i], ret);
+	}
 }
 
 static int tc9564_dwmac_vf_ping(struct tc9564_vf *hw)
@@ -917,6 +979,7 @@ static int tc9564_dwmac_vf_up(struct net_device *dev)
 	netif_tx_start_all_queues(priv->dev);
 	stmmac_enable_all_dma_irq(priv);
 	set_bit(TC9564_VF_STATE_UP, &hw->state);
+	tc9564_dwmac_vf_sync_mc(dev);
 
 	return 0;
 
@@ -1040,11 +1103,11 @@ static void tc9564_dwmac_vf_restore(struct net_device *dev)
 	netif_device_attach(dev);
 }
 
-static void tc9564_dwmac_vf_pf_work(struct work_struct *work)
+static void tc9564_dwmac_vf_work(struct work_struct *work)
 {
-	struct tc9564_vf *hw = container_of(work, struct tc9564_vf, pf_work);
+	struct tc9564_vf *hw = container_of(work, struct tc9564_vf, work);
 	struct net_device *dev = dev_get_drvdata(hw->dev);
-	unsigned long events = xchg(&hw->pf_events, 0);
+	unsigned long events = xchg(&hw->events, 0);
 
 	if (events & BIT(TC9564_VF_EVENT_PF_DOWN)) {
 		/* The PF may hold RTNL while waiting for the ack */
@@ -1065,6 +1128,11 @@ static void tc9564_dwmac_vf_pf_work(struct work_struct *work)
 		scoped_guard(mutex, &hw->lock)
 			tc9564_dwmac_vf_restore(dev);
 		rtnl_unlock();
+	}
+
+	if (events & BIT(TC9564_VF_EVENT_SYNC_MC)) {
+		guard(mutex)(&hw->lock);
+		tc9564_dwmac_vf_sync_mc(dev);
 	}
 }
 
@@ -1117,16 +1185,16 @@ static int tc9564_dwmac_vf_stop(struct net_device *dev)
 	return 0;
 }
 
-/*
- * The VF shares the MAC filter table with its PF. VF addresses are
- * programmed by the PF through the mailbox, so the VF must never touch
- * the shared filter registers.
- */
 static void tc9564_dwmac_vf_set_filter(struct mac_device_info *hw,
 				       struct net_device *dev,
 				       struct netdev_hw_addr_list *uc,
 				       struct netdev_hw_addr_list *mc)
 {
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *vf = priv->plat->bsp_priv;
+
+	set_bit(TC9564_VF_EVENT_SYNC_MC, &vf->events);
+	schedule_work(&vf->work);
 }
 
 static int tc9564_dwmac_vf_set_ringparam(struct net_device *dev,
@@ -1486,7 +1554,7 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
-	INIT_WORK(&hw->pf_work, tc9564_dwmac_vf_pf_work);
+	INIT_WORK(&hw->work, tc9564_dwmac_vf_work);
 
 	ret = tc9564_dwmac_vf_link_pf(pdev);
 	if (ret)
@@ -1596,7 +1664,7 @@ static void tc9564_dwmac_vf_remove(struct pci_dev *pdev)
 	tc9564_dwmac_vf_mbox_irq_enable(hw, false);
 	free_irq(pci_irq_vector(pdev, 0), hw);
 	/* Ack a PF_DOWN received before the mbox interrupt was disabled */
-	flush_work(&hw->pf_work);
+	flush_work(&hw->work);
 	pci_free_irq_vectors(pdev);
 }
 

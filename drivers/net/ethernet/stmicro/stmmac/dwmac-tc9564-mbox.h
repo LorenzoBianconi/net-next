@@ -57,6 +57,7 @@ struct tc9564_mbox_msg {
 #define TC9564_MBOX_OP_ADD_MAC_ADDR_LEN		10
 #define TC9564_MBOX_OP_VF_REGISTER_LEN		1
 #define TC9564_MBOX_OP_GET_MTU_LEN		2
+#define TC9564_MBOX_OP_MC_ADDR_LEN		ETH_ALEN
 
 enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_ADD_MAC_ADDR		= 0x01,
@@ -105,6 +106,12 @@ enum tc9564_mbox_opcode {
 	TC9564_MBOX_OP_PING			= 0x3a,
 	/* VF -> PF: get the PF MTU (le16), the VF must be registered */
 	TC9564_MBOX_OP_GET_MTU			= 0x3b,
+	/* VF -> PF: add a multicast address to the VF filter, the VF must be
+	 * registered. The PF drops the VF multicast filter when the VF is
+	 * unregistered or sends TC9564_MBOX_OP_FLUSH_MC.
+	 */
+	TC9564_MBOX_OP_ADD_MC_ADDR		= 0x3c,
+	TC9564_MBOX_OP_FLUSH_MC			= 0x3d,
 	TC9564_MBOX_OP_ACK_MSG			= 0xff,
 };
 
