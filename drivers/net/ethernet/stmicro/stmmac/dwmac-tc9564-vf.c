@@ -480,15 +480,15 @@ static void tc9564_dwmac_vf_init_tx_chan(struct stmmac_priv *priv,
  * control), shared with the PF and the other VFs: do not program the MTL RX
  * queue.
  */
-static void c9564_dwmac_vf_dma_rx_mode(struct stmmac_priv *priv,
-				       void __iomem *ioaddr, int mode,
-				       u32 chan, int fifosz, u8 qmode)
+static void tc9564_dwmac_vf_dma_rx_mode(struct stmmac_priv *priv,
+					void __iomem *ioaddr, int mode,
+					u32 chan, int fifosz, u8 qmode)
 {
 }
 
-static void c9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
-				       void __iomem *ioaddr, int mode,
-				       u32 chan, int fifosz, u8 qmode)
+static void tc9564_dwmac_vf_dma_tx_mode(struct stmmac_priv *priv,
+					void __iomem *ioaddr, int mode,
+					u32 chan, int fifosz, u8 qmode)
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
 	u32 val, tc;
@@ -1312,8 +1312,8 @@ static int tc9564_dwmac_vf_mac_setup(void *p, struct mac_device_info *mac)
 	hw->dma.init_chan = tc9564_dwmac_vf_init_chan;
 	hw->dma.init_rx_chan = tc9564_dwmac_vf_init_rx_chan;
 	hw->dma.init_tx_chan = tc9564_dwmac_vf_init_tx_chan;
-	hw->dma.dma_rx_mode = c9564_dwmac_vf_dma_rx_mode;
-	hw->dma.dma_tx_mode = c9564_dwmac_vf_dma_tx_mode;
+	hw->dma.dma_rx_mode = tc9564_dwmac_vf_dma_rx_mode;
+	hw->dma.dma_tx_mode = tc9564_dwmac_vf_dma_tx_mode;
 	hw->dma.enable_dma_irq = tc9564_dwmac_vf_enable_dma_irq;
 	hw->dma.disable_dma_irq = tc9564_dwmac_vf_disable_dma_irq;
 	hw->dma.start_tx = tc9564_dwmac_vf_dma_start_tx;
