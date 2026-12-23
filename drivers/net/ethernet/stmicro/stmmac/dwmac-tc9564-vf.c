@@ -563,8 +563,10 @@ static void tc9564_dwmac_vf_dma_stop_tx(struct stmmac_priv *priv,
 					void __iomem *ioaddr, u32 chan)
 {
 	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u32 val;
 
-	dwxgmac2_dma_stop_tx(priv, ioaddr, hw->chan);
+	val = readl(ioaddr + XGMAC_DMA_CH_TX_CONTROL(hw->chan));
+	writel(val & ~XGMAC_TXST, ioaddr + XGMAC_DMA_CH_TX_CONTROL(hw->chan));
 }
 
 static void tc9564_dwmac_vf_dma_start_rx(struct stmmac_priv *priv,
