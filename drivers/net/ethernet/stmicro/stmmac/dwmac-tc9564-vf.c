@@ -920,12 +920,17 @@ static int tc9564_dwmac_vf_up(struct net_device *dev)
 	return 0;
 
 error_stop_dma:
+	tc9564_dwmac_vf_release_msg(hw);
 	for (i = 0; i < priv->plat->rx_queues_to_use; i++)
 		stmmac_stop_rx(priv, priv->ioaddr, i);
 	for (i = 0; i < priv->plat->tx_queues_to_use; i++) {
 		stmmac_stop_tx(priv, priv->ioaddr, i);
 		hrtimer_cancel(&priv->dma_conf.tx_queue[i].txtimer);
 	}
+	free_dma_desc_resources(priv, &priv->dma_conf);
+
+	return ret;
+
 error_free_dma_desc:
 	free_dma_desc_resources(priv, &priv->dma_conf);
 error_release:
@@ -936,8 +941,8 @@ error_release:
 
 /* Stop the VF DMA channel and free the rings. Only the VF resources are
  * touched, the shared MAC is owned by the PF. RTNL is not required, so it
- * can run on TC9564_MBOX_OP_PF_DOWN. The caller unregisters from the PF if
- * needed.
+ * can run on TC9564_MBOX_OP_PF_DOWN. The caller unregisters from the PF
+ * before, if needed (see tc9564_dwmac_vf_release()).
  */
 static void tc9564_dwmac_vf_down(struct net_device *dev)
 {
@@ -967,6 +972,15 @@ static void tc9564_dwmac_vf_down(struct net_device *dev)
 	clear_bit(TC9564_VF_STATE_UP, &hw->state);
 }
 
+static void tc9564_dwmac_vf_release(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+
+	tc9564_dwmac_vf_release_msg(hw);
+	tc9564_dwmac_vf_down(dev);
+}
+
 /* Stop any access to the shared eMAC, without RTNL. The VF does not
  * unregister on TC9564_MBOX_OP_PF_DOWN: the PF has already unregistered it
  * and the mbox SRAM must not be accessed once PF_DOWN is acked.
@@ -985,9 +999,10 @@ static void tc9564_dwmac_vf_quiesce(struct net_device *dev, bool unregister)
 	if (!test_bit(TC9564_VF_STATE_UP, &hw->state))
 		return;
 
-	tc9564_dwmac_vf_down(dev);
 	if (unregister)
-		tc9564_dwmac_vf_release_msg(hw);
+		tc9564_dwmac_vf_release(dev);
+	else
+		tc9564_dwmac_vf_down(dev);
 	/* Refuse the ethtool requests until the VF is restored */
 	netif_device_detach(dev);
 }
@@ -1086,8 +1101,7 @@ static int tc9564_dwmac_vf_stop(struct net_device *dev)
 	 */
 	scoped_guard(mutex, &hw->lock) {
 		if (test_bit(TC9564_VF_STATE_UP, &hw->state)) {
-			tc9564_dwmac_vf_down(dev);
-			tc9564_dwmac_vf_release_msg(hw);
+			tc9564_dwmac_vf_release(dev);
 		}
 	}
 	/* A closed VF ignores TC9564_MBOX_OP_PF_READY: attach the
@@ -1135,8 +1149,7 @@ static int tc9564_dwmac_vf_set_ringparam(struct net_device *dev,
 
 	running = test_bit(TC9564_VF_STATE_UP, &hw->state);
 	if (running) {
-		tc9564_dwmac_vf_down(dev);
-		tc9564_dwmac_vf_release_msg(hw);
+		tc9564_dwmac_vf_release(dev);
 	}
 
 	priv->dma_conf.dma_rx_size = ring->rx_pending;
@@ -1158,8 +1171,7 @@ static int tc9564_dwmac_vf_change_mtu(struct net_device *dev, int new_mtu)
 
 	running = test_bit(TC9564_VF_STATE_UP, &hw->state);
 	if (running) {
-		tc9564_dwmac_vf_down(dev);
-		tc9564_dwmac_vf_release_msg(hw);
+		tc9564_dwmac_vf_release(dev);
 	}
 
 	WRITE_ONCE(dev->mtu, new_mtu);

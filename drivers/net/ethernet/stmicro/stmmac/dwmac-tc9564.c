@@ -411,16 +411,39 @@ static void tc9564_desc_set_sec_addr(struct dma_desc *p, dma_addr_t addr,
 }
 
 #define TC9564_BC_ADDR_SLOT		6
+static void tc9564_set_bc_filter(struct stmmac_priv *priv)
+{
+	static const u8 baddr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	struct tc9564_data *td = priv->plat->bsp_priv;
+	unsigned long vf_active = READ_ONCE(td->vf_active);
+	u32 max_chan, bmask = BIT(0);
+	int i, ret;
+
+	lockdep_assert_held(&td->ind_acc_lock);
+
+	max_chan = max(priv->plat->tx_queues_to_use,
+		       priv->plat->rx_queues_to_use);
+	for (i = 0; i < TC9564_MAX_ID_VF; i++) {
+		if (vf_active & BIT(i))
+			bmask |= BIT(max_chan + i);
+	}
+
+	stmmac_set_umac_addr(priv, priv->hw, baddr, TC9564_BC_ADDR_SLOT);
+
+	ret = tc9564_ind_acc_write(priv->ioaddr, TC9564_BC_ADDR_SLOT, bmask);
+	if (ret)
+		netdev_warn(priv->dev, "failed to set broadcast XDCS: %d\n",
+			    ret);
+}
+
 static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev,
 			      struct netdev_hw_addr_list *uc,
 			      struct netdev_hw_addr_list *mc)
 {
-	static const u8 baddr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 	struct stmmac_priv *priv = netdev_priv(dev);
-	u32 max_chan, chan = priv->plat->rx_queues_cfg[0].chan;
+	u32 chan = priv->plat->rx_queues_cfg[0].chan;
 	struct tc9564_data *td = priv->plat->bsp_priv;
 	void __iomem *ioaddr = hw->pcsr;
-	u32 bmask = BIT(0);
 	int i, ret;
 
 	guard(spinlock_bh)(&td->ind_acc_lock);
@@ -437,19 +460,7 @@ static void tc9564_set_filter(struct mac_device_info *hw, struct net_device *dev
 			netdev_warn(dev, "failed to set XDCS: %d\n", ret);
 	}
 
-	/* Duplicate broadcast traffic to the PF and all the VFs. The VFs use
-	 * the DMA channels following the PF ones (see tc9564_dwmac_probe()).
-	 */
-	max_chan = max(priv->plat->tx_queues_to_use,
-		       priv->plat->rx_queues_to_use);
-	for (i = 0; i < TC9564_MAX_ID_VF; i++)
-		bmask |= BIT(max_chan + i);
-
-	stmmac_set_umac_addr(priv, hw, baddr, TC9564_BC_ADDR_SLOT);
-
-	ret = tc9564_ind_acc_write(ioaddr, TC9564_BC_ADDR_SLOT, bmask);
-	if (ret)
-		netdev_warn(dev, "failed to set broadcast XDCS: %d\n", ret);
+	tc9564_set_bc_filter(priv);
 }
 
 static int tc9564_pcs_init(struct stmmac_priv *priv)
@@ -643,13 +654,35 @@ static int tc9564_dwmac_set_vf_filter(struct tc9564_data *td,
 				      struct stmmac_priv *priv, const u8 *addr,
 				      enum tc9564_mbox_msg_type src)
 {
+	int ret;
+
 	guard(spinlock_bh)(&td->ind_acc_lock);
 
 	tc9564_enable_da_map(priv->ioaddr);
 	stmmac_set_umac_addr(priv, priv->hw, addr, src);
 
-	return tc9564_ind_acc_write(priv->ioaddr, src,
-				    BIT(tc9564_dwmac_vf_chan(td, src)));
+	ret = tc9564_ind_acc_write(priv->ioaddr, src,
+				   BIT(tc9564_dwmac_vf_chan(td, src)));
+	if (ret)
+		return ret;
+
+	tc9564_set_bc_filter(priv);
+
+	return 0;
+}
+
+static void tc9564_dwmac_clear_vf_filter(struct tc9564_data *td,
+					 struct stmmac_priv *priv,
+					 enum tc9564_mbox_msg_type src)
+{
+	guard(spinlock_bh)(&td->ind_acc_lock);
+
+	/* The address is latched in the RX clock domain on the low register
+	 * write
+	 */
+	writel(0, priv->ioaddr + XGMAC_ADDRx_HIGH(src));
+	writel(0, priv->ioaddr + XGMAC_ADDRx_LOW(src));
+	tc9564_set_bc_filter(priv);
 }
 
 static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
@@ -741,14 +774,22 @@ static int tc9564_dwmac_mbox_read(struct tc9564_data *td,
 		msg.ack.tlv.len = TC9564_MBOX_OP_GET_MTU_LEN;
 		break;
 	}
-	case TC9564_MBOX_OP_VF_RELEASE:
+	case TC9564_MBOX_OP_VF_RELEASE: {
+		struct net_device *ndev = dev_get_drvdata(td->dev);
+
 		if (src < TC9564_MBOX_MSG_VF0 || src > TC9564_MBOX_MSG_VF2) {
 			err = -EINVAL;
 			break;
 		}
 
-		clear_bit(src - TC9564_MBOX_MSG_VF0, &td->vf_active);
+		/* The VF releases its DMA channel before stopping it: stop
+		 * routing the VF frames, they would block the MTL RX queue 0.
+		 */
+		if (test_and_clear_bit(src - TC9564_MBOX_MSG_VF0,
+				       &td->vf_active))
+			tc9564_dwmac_clear_vf_filter(td, netdev_priv(ndev), src);
 		break;
+	}
 	case TC9564_MBOX_OP_ACK_MSG:
 		dev_dbg(td->dev, "received ack\n");
 		return 0;
