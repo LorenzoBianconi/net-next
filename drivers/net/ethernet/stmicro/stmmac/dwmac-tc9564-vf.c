@@ -42,6 +42,7 @@ enum {
 	TC9564_VF_EVENT_PF_DOWN,
 	TC9564_VF_EVENT_PF_READY,
 	TC9564_VF_EVENT_SYNC_MC,
+	TC9564_VF_EVENT_LINK,
 };
 
 enum {
@@ -75,6 +76,10 @@ struct tc9564_vf {
 	 */
 	struct mutex lock;
 	unsigned long state;	/* TC9564_VF_STATE_* bits */
+
+	/* PF link state, TC9564_MBOX_OP_PHY_LINK payload set in hard IRQ */
+	spinlock_t link_lock;
+	u8 link[TC9564_MBOX_OP_PHY_LINK_LEN];
 
 	struct stmmac_desc_ops desc;
 	struct stmmac_dma_ops dma;
@@ -192,6 +197,15 @@ static int tc9564_dwmac_vf_mbox_read(struct tc9564_vf *hw,
 	memset(&msg.ack, 0, sizeof(msg.ack));
 	switch (msg.data.tlv.type) {
 	case TC9564_MBOX_OP_PHY_LINK:
+		if (msg.data.tlv.len != TC9564_MBOX_OP_PHY_LINK_LEN) {
+			err = -EINVAL;
+			break;
+		}
+
+		scoped_guard(spinlock, &hw->link_lock)
+			memcpy(hw->link, msg.data.p, sizeof(hw->link));
+		set_bit(TC9564_VF_EVENT_LINK, &hw->events);
+		schedule_work(&hw->work);
 		break;
 	case TC9564_MBOX_OP_PF_DOWN:
 		/* Set PF_DOWN and drop the events not processed yet, that are
@@ -975,7 +989,7 @@ static int tc9564_dwmac_vf_up(struct net_device *dev)
 		goto error_stop_dma;
 
 	stmmac_enable_all_queues(priv);
-	netif_carrier_on(priv->dev);
+	/* The carrier follows the PF link, sent once the VF is registered */
 	netif_tx_start_all_queues(priv->dev);
 	stmmac_enable_all_dma_irq(priv);
 	set_bit(TC9564_VF_STATE_UP, &hw->state);
@@ -1103,6 +1117,27 @@ static void tc9564_dwmac_vf_restore(struct net_device *dev)
 	netif_device_attach(dev);
 }
 
+static void tc9564_dwmac_vf_update_carrier(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	bool link;
+
+	lockdep_assert_held(&hw->lock);
+
+	if (!test_bit(TC9564_VF_STATE_UP, &hw->state))
+		return;
+
+	scoped_guard(spinlock_irqsave, &hw->link_lock)
+		link = hw->link[TC9564_MBOX_PHY_LINK_FLAGS] &
+		       TC9564_MBOX_PHY_LINK_F_UP;
+
+	if (link)
+		netif_carrier_on(dev);
+	else
+		netif_carrier_off(dev);
+}
+
 static void tc9564_dwmac_vf_work(struct work_struct *work)
 {
 	struct tc9564_vf *hw = container_of(work, struct tc9564_vf, work);
@@ -1133,6 +1168,11 @@ static void tc9564_dwmac_vf_work(struct work_struct *work)
 	if (events & BIT(TC9564_VF_EVENT_SYNC_MC)) {
 		guard(mutex)(&hw->lock);
 		tc9564_dwmac_vf_sync_mc(dev);
+	}
+
+	if (events & BIT(TC9564_VF_EVENT_LINK)) {
+		guard(mutex)(&hw->lock);
+		tc9564_dwmac_vf_update_carrier(dev);
 	}
 }
 
@@ -1311,6 +1351,50 @@ static int tc9564_dwmac_vf_ndo_set_features(struct net_device *dev,
 	return 0;
 }
 
+static int
+tc9564_dwmac_vf_get_link_ksettings(struct net_device *dev,
+				   struct ethtool_link_ksettings *cmd)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u8 link[TC9564_MBOX_OP_PHY_LINK_LEN];
+
+	scoped_guard(spinlock_irqsave, &hw->link_lock)
+		memcpy(link, hw->link, sizeof(link));
+
+	cmd->base.autoneg = link[TC9564_MBOX_PHY_LINK_AUTONEG];
+	cmd->base.port = link[TC9564_MBOX_PHY_LINK_PORT];
+	cmd->base.eth_tp_mdix = link[TC9564_MBOX_PHY_LINK_MDIX];
+	cmd->base.eth_tp_mdix_ctrl = link[TC9564_MBOX_PHY_LINK_MDIX_CTRL];
+	cmd->base.master_slave_cfg = link[TC9564_MBOX_PHY_LINK_MS_CFG];
+	cmd->base.master_slave_state = link[TC9564_MBOX_PHY_LINK_MS_STATE];
+	if (netif_carrier_ok(dev)) {
+		cmd->base.speed =
+			get_unaligned_le32(&link[TC9564_MBOX_PHY_LINK_SPEED]);
+		cmd->base.duplex = link[TC9564_MBOX_PHY_LINK_DUPLEX];
+	} else {
+		cmd->base.speed = SPEED_UNKNOWN;
+		cmd->base.duplex = DUPLEX_UNKNOWN;
+	}
+
+	return 0;
+}
+
+static void tc9564_dwmac_vf_get_pauseparam(struct net_device *dev,
+					   struct ethtool_pauseparam *pause)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct tc9564_vf *hw = priv->plat->bsp_priv;
+	u8 flags;
+
+	scoped_guard(spinlock_irqsave, &hw->link_lock)
+		flags = hw->link[TC9564_MBOX_PHY_LINK_FLAGS];
+
+	pause->autoneg = !!(flags & TC9564_MBOX_PHY_LINK_F_PAUSE_AN);
+	pause->rx_pause = !!(flags & TC9564_MBOX_PHY_LINK_F_RX_PAUSE);
+	pause->tx_pause = !!(flags & TC9564_MBOX_PHY_LINK_F_TX_PAUSE);
+}
+
 static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 					 struct net_device *dev)
 {
@@ -1349,11 +1433,13 @@ static void tc9564_dwmac_vf_netdev_setup(struct tc9564_vf *hw,
 	hw->ethtool_ops.get_regs = NULL;
 	hw->ethtool_ops.get_regs_len = NULL;
 	hw->ethtool_ops.nway_reset = NULL;
+	hw->ethtool_ops.get_pauseparam = tc9564_dwmac_vf_get_pauseparam;
 	hw->ethtool_ops.set_pauseparam = NULL;
 	hw->ethtool_ops.self_test = NULL;
 	hw->ethtool_ops.set_wol = NULL;
 	hw->ethtool_ops.set_eee = NULL;
 	hw->ethtool_ops.set_rxfh = NULL;
+	hw->ethtool_ops.get_link_ksettings = tc9564_dwmac_vf_get_link_ksettings;
 	hw->ethtool_ops.set_link_ksettings = NULL;
 	hw->ethtool_ops.get_ts_info = ethtool_op_get_ts_info;
 	dev->ethtool_ops = &hw->ethtool_ops;
@@ -1555,6 +1641,8 @@ static int tc9564_dwmac_vf_probe(struct pci_dev *pdev,
 		return ret;
 
 	INIT_WORK(&hw->work, tc9564_dwmac_vf_work);
+	spin_lock_init(&hw->link_lock);
+	hw->link[TC9564_MBOX_PHY_LINK_PORT] = PORT_OTHER;
 
 	ret = tc9564_dwmac_vf_link_pf(pdev);
 	if (ret)
