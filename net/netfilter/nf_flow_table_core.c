@@ -588,12 +588,19 @@ static inline bool nf_flow_dst_check_neigh(struct flow_offload *flow, int dir)
 	struct flow_offload_tuple *other_tuple;
 	struct neighbour *neigh;
 	struct net_device *dev;
+	u8 l3proto;
 	u8 state;
 	bool ret;
 
 	other_tuple = &flow->tuplehash[!dir].tuple;
 
-	switch (other_tuple->l3proto) {
+	/* dst_cache is the outer route of a tunnel flow. */
+	if (other_tuple->tun_num && other_tuple->tun.encap_proto)
+		l3proto = other_tuple->tun.encap_proto;
+	else
+		l3proto = other_tuple->l3proto;
+
+	switch (l3proto) {
 	case NFPROTO_IPV4: {
 		const struct rtable *rt;
 		__be32 daddr;
