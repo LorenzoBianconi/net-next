@@ -971,6 +971,8 @@ airoha_ppe_foe_l2_flow_commit_entry(struct airoha_ppe *ppe,
 	struct airoha_flow_table_entry *prev;
 
 	e->type = FLOW_TYPE_L2;
+	/* L2 flows are not bound to any PPE hw slot */
+	e->hash = 0xffff;
 	prev = rhashtable_lookup_get_insert_fast(&ppe->l2_flows, &e->l2_node,
 						 airoha_l2_flow_table_params);
 	if (!prev)
