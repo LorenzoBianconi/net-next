@@ -811,10 +811,19 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
 
 	hlist_del_init(&e->list);
 	if (e->hash != 0xffff) {
-		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
-		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
-					  AIROHA_FOE_STATE_INVALID);
-		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
+		struct airoha_foe_entry *hwe;
+
+		/* The hw slot could have been reused by another flow after
+		 * the entry aged out. Do not invalidate it in this case.
+		 */
+		hwe = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
+		if (!hwe || airoha_ppe_foe_compare_entry(e, hwe)) {
+			e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+			e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+						  AIROHA_FOE_STATE_INVALID);
+			airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash,
+						    false);
+		}
 		e->hash = 0xffff;
 	}
 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
@@ -895,6 +904,10 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
 
 	hwe.bridge.data = e->data.bridge.data;
 	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
+	/* Store the committed entry in order to verify the subflow still
+	 * owns the hw slot.
+	 */
+	memcpy(&f->data, &hwe, sizeof(hwe));
 
 	return 0;
 }
@@ -1031,7 +1044,8 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
 
 		ib1 = READ_ONCE(hwe->ib1);
 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
-		if (state != AIROHA_FOE_STATE_BIND) {
+		if (state != AIROHA_FOE_STATE_BIND ||
+		    !airoha_ppe_foe_compare_entry(iter, hwe)) {
 			iter->hash = 0xffff;
 			airoha_ppe_foe_remove_flow(ppe, iter);
 			continue;
