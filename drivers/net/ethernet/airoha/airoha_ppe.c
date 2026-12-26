@@ -630,7 +630,7 @@ static void airoha_ppe_foe_flow_stats_reset(struct airoha_ppe *ppe,
 		airoha_ppe_foe_flow_stat_entry_reset(ppe, npu, i);
 }
 
-static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+static bool airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
 					     struct airoha_npu *npu,
 					     struct airoha_foe_entry *hwe,
 					     u32 hash)
@@ -642,13 +642,13 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
 
 	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
 	if (ppe_num_stats_entries < 0)
-		return;
+		return false;
 
 	if (airoha_ppe_foe_get_flow_stats_index(ppe, hash, &index))
-		return;
+		return false;
 
 	if (index >= ppe_num_stats_entries)
-		return;
+		return false;
 
 	if (type == PPE_PKT_TYPE_BRIDGE) {
 		data = &hwe->bridge.data;
@@ -666,7 +666,7 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
 
 	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2);
 	if (pse_port == FE_PSE_PORT_CDM4)
-		return;
+		return false;
 
 	airoha_ppe_foe_flow_stat_entry_reset(ppe, npu, index);
 
@@ -683,6 +683,8 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
 		  AIROHA_FOE_IB2_PSE_QOS);
 	*ib2 |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, 6) |
 		FIELD_PREP(AIROHA_FOE_IB2_NBQ, nbq);
+
+	return true;
 }
 
 static struct airoha_foe_entry *
@@ -769,7 +771,7 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
 
 static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
 				       struct airoha_foe_entry *e,
-				       u32 hash, bool rx_wlan)
+				       u32 hash, bool rx_wlan, bool *reset)
 {
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
@@ -777,6 +779,9 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
 	struct airoha_eth *eth = ppe->eth;
 	struct airoha_npu *npu;
 	int err = 0;
+
+	if (reset)
+		*reset = false;
 
 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
 	wmb();
@@ -793,8 +798,13 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
 		goto unlock;
 	}
 
-	if (!rx_wlan)
-		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash);
+	if (!rx_wlan) {
+		bool ret;
+
+		ret = airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash);
+		if (reset)
+			*reset = ret;
+	}
 
 	if (hash < sram_num_entries)
 		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
@@ -822,7 +832,7 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
 			e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
 						  AIROHA_FOE_STATE_INVALID);
 			airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash,
-						    false);
+						    false, NULL);
 		}
 		e->hash = 0xffff;
 	}
@@ -903,7 +913,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
 	}
 
 	hwe.bridge.data = e->data.bridge.data;
-	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
+	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan, NULL);
 	/* Store the committed entry in order to verify the subflow still
 	 * owns the hw slot.
 	 */
@@ -935,6 +945,8 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 
 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+		bool reset;
+
 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
 			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
 			if (state != AIROHA_FOE_STATE_BIND) {
@@ -947,9 +959,16 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 		if (!airoha_ppe_foe_compare_entry(e, hwe))
 			continue;
 
-		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan,
+					    &reset);
 		commit_done = true;
 		e->hash = hash;
+		/* Hw counters are reset binding the entry. If the counters
+		 * have not been reset, use the current value as baseline.
+		 */
+		memset(&e->stats, 0, sizeof(e->stats));
+		if (!reset)
+			airoha_ppe_foe_entry_get_stats(ppe, hash, &e->stats);
 	}
 
 	if (commit_done)
@@ -1308,6 +1327,11 @@ static void airoha_ppe_flow_update_stats(struct airoha_eth *eth,
 	u32 idle = airoha_ppe_entry_idle_time(eth->ppe, e);
 
 	f->stats.lastused = jiffies - idle * HZ;
+
+	/* Run under ppe_lock since e->hash and e->stats are updated by
+	 * airoha_ppe_foe_insert_entry() binding the entry.
+	 */
+	spin_lock_bh(&ppe_lock);
 	if (e->hash != 0xffff) {
 		struct airoha_foe_stats64 stats = {};
 
@@ -1316,6 +1340,7 @@ static void airoha_ppe_flow_update_stats(struct airoha_eth *eth,
 		f->stats.bytes += (stats.bytes - e->stats.bytes);
 		e->stats = stats;
 	}
+	spin_unlock_bh(&ppe_lock);
 }
 
 static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
